@@ -1,0 +1,11 @@
+{
+  "clip": "N03",
+  "frames": 750,
+  "cuts_or_large_changes": 11,
+  "variant_side": "right",
+  "paired_pixel_samples": 10396541,
+  "aligned_luma_change": [
+    1.9424976056940477,
+    1.4313140303106582
+  ]
+}

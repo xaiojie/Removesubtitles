@@ -1,0 +1,11 @@
+{
+  "clip": "U02",
+  "frames": 900,
+  "cuts_or_large_changes": 14,
+  "variant_side": "left",
+  "paired_pixel_samples": 12113431,
+  "aligned_luma_change": [
+    1.8358729248550638,
+    1.0894000221737343
+  ]
+}

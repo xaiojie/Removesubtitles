@@ -1,0 +1,23 @@
+{
+  "clip": "G01",
+  "frames": 899,
+  "cuts_or_large_changes": 0,
+  "variant_side": "right",
+  "paired_pixel_samples": 226104397,
+  "aligned_luma_change": [
+    3.0501426117776913,
+    2.3948670356905972
+  ],
+  "clean_reference_luma_MAE": [
+    7.500692684243072,
+    7.45199884422958
+  ],
+  "clean_reference_high_frequency_MAE": [
+    3.5362450376140173,
+    3.483151478293512
+  ],
+  "clean_reference_delta_MAE": [
+    3.9794024874957854,
+    3.748555951152234
+  ]
+}
