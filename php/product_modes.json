@@ -1,10 +1,10 @@
 {
-  "catalog_version": "2026-11-27.8",
+  "catalog_version": "2026-11-30.1",
   "default": "pro",
   "modes": {
     "lite": {
       "label": "Lite · 快速",
-      "description": "追踪选区内的字幕行、描边和底板，保留半透明底色下的背景，再用 LaMa 修补遮挡。",
+      "description": "追踪选区内的字幕行、描边和底板，保留半透明底色下的背景，用 LaMa 修补遮挡，再对齐相邻帧以减轻修补区域的波动。",
       "subtitles": true,
       "watermarks": false,
       "stages": ["ocr_lama"]
@@ -43,7 +43,7 @@
       "native_thin_ocr": true, "recover_static_text": true, "alternate_line_heights": true,
       "track_line_panel_edges": true, "split_ocr_shapes": true,
       "group_wrapped_words": true, "follow_scaled_rows": true,
-      "track_opaque_cards": true, "protect_side_labels": true
+      "track_opaque_cards": true, "protect_side_labels": true, "temporal_stabilization": true
     },
     "clear": {
       "preset": "balanced", "steps": 5, "cfg_scale": 1.0, "lora_scale": 1.15, "seed": 20261113,

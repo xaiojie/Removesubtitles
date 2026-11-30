@@ -55,6 +55,7 @@ class LiteOptions:
     follow_scaled_rows: bool = False
     track_opaque_cards: bool = False
     protect_side_labels: bool = False
+    temporal_stabilization: bool = False
 
     def __post_init__(self):
         if min(self.sample_stride, self.detector_max_side, self.batch_size) < 1:
@@ -571,6 +572,10 @@ def run(folder, request):
         ok, first = video.read()
         if not ok or list(first.shape[1::-1]) != request['dimensions']:
             raise ValueError('视频无法解码或显示尺寸不一致')
+        stabilizer = None
+        if options.temporal_stabilization:
+            from lite_temporal import TemporalStabilizer
+            stabilizer = TemporalStabilizer(rois, *request['dimensions'])
         anchor = find(first)
         tracks = {}
         previous_boxes = None
@@ -594,17 +599,25 @@ def run(folder, request):
                     original_last = boxes[-1]
                     boxes = reject_transient_skin(frames,boxes,previous_boxes,anchor if ok else None)
                     previous_boxes = original_last
+                if stabilizer:
+                    originals = [stabilizer.snapshot(frame) for frame in frames]
                 repaired = (restore_joint(frames, boxes, rois, lama, options, tracks, profiles,
                                           reveal=reveal, static_sources=static_sources,
                                           first_index=count) if options.mask_mode != 'boxes'
                             else restore(frames, boxes, lama, options))
-                for frame in repaired:
-                    writer.write(memoryview(np.ascontiguousarray(frame)))
+                for index, frame in enumerate(repaired):
+                    output = stabilizer.push(originals[index], frame) if stabilizer else frame
+                    if output is not None:
+                        writer.write(memoryview(np.ascontiguousarray(output)))
                 repaired_count += sum(bool(selection) for selection in boxes)
                 count += len(frames)
                 report(min(98, 4 + 94 * count / total), '裁带检测并逐句去字幕')
                 if not ok:
                     break
+            if stabilizer:
+                last = stabilizer.flush()
+                if last is not None:
+                    writer.write(memoryview(np.ascontiguousarray(last)))
     print(f'Lite: {repaired_count}/{count} 帧命中 OCR', flush=True)
 
 
