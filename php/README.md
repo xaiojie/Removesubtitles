@@ -19,13 +19,12 @@ bash scripts/deploy.sh all --components both --with-api --network auto --yes
 bash scripts/deploy.sh api-status
 ```
 
-默认按双卡启动免鉴权内部接口：**`8811`（GPU 0）** 与 **`8812`（GPU 1）**（`--gpu-ports 0:8811,1:8812`）。单条命令即可启停两个端口：
+默认启动统一免鉴权内部接口：**`8810`**，单队列自动探测并负载均衡至本机全部可用 NVIDIA GPU（也可用 `--gpu 0,1` 指定子集）。单条命令即可启停：
 
 ```bash
-bash scripts/deploy.sh api-start    # 自动停止旧 8810，启动 8811(GPU 0) + 8812(GPU 1)
+bash scripts/deploy.sh api-start    # 启动 8810 统一入口 + 自动多卡调度队列
 bash scripts/deploy.sh api-status
-curl -fsS http://127.0.0.1:8811/api/modes
-curl -fsS http://127.0.0.1:8812/api/modes
+curl -fsS http://127.0.0.1:8810/api/modes
 ```
 
 只管理 PHP 服务可使用 `api-start`、`api-status`、`api-stop`。后台进程支持断开 SSH 后继续运行。机器重启后执行 `api-start`。接口和队列日志分别在 `.deploy/api/http/service.log`、`.deploy/api/worker/service.log`。网页提交的三档任务和直接提交的 API 任务都进入该队列，每个视频有独立任务 ID。LTX 测试、MuseTalk 和显式自定义模型调用沿用网页服务的处理路径。[调度配置与资源记录](../docs/queue-scheduling.md)
@@ -57,7 +56,7 @@ curl -fsS http://127.0.0.1:8812/api/modes
 提交使用 `multipart/form-data`。文件字段为 `video`，档位字段为 `mode`，可选 `lite`、`pro`、`max`，省略时使用 `pro`。`regions` 是一个 JSON 数组。每个元素的 `type` 取 `subtitle` 或 `watermark`，`roi` 为显示画面的原像素坐标 `[左, 上, 右, 下]`，左上角为原点，右、下边界不包含在框内。浏览器预览若缩放过，需要换算回视频显示尺寸。Lite 只接受字幕选区。以下例子使用一段 1280×720 视频。
 
 ```bash
-BASE=http://127.0.0.1:8811
+BASE=http://127.0.0.1:8810
 curl -sS "$BASE/api/modes"
 
 curl -sS "$BASE/api/jobs" \

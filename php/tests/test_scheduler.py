@@ -24,6 +24,7 @@ folder = Path(sys.argv[3])
 request = json.loads((folder / 'request.json').read_text())
 with (folder / 'starts').open('a') as f:
     f.write(str(os.getpid()) + '\\n')
+(folder / 'gpu_seen').write_text(os.environ.get('CUDA_VISIBLE_DEVICES', ''))
 print('JOB_STATUS {"percent":15,"stage":"fixture running"}', flush=True)
 if request.get('oom_once') and len((folder / 'starts').read_text().splitlines()) == 1:
     time.sleep(.3)
@@ -211,6 +212,40 @@ class QueueTests(unittest.TestCase):
         new.terminate()
         new.wait(timeout=5)
 
+    def test_balances_two_heavy_jobs_across_two_gpus_simultaneously(self):
+        multi_smi = '''#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+if any('query-compute-apps' in arg for arg in sys.argv):
+    sys.exit(0)
+free = Path(os.environ['FIXTURE_FREE']).read_text().strip()
+if '-i' in sys.argv:
+    idx = sys.argv[sys.argv.index('-i') + 1]
+    print(f'GPU-card-{idx}, 16000, {free}, 10')
+else:
+    print(f'GPU-card-0, 16000, {free}, 10')
+    print(f'GPU-card-1, 16000, {free}, 5')
+'''
+        smi = self.root / 'nvidia-smi'
+        smi.write_text(multi_smi)
+        smi.chmod(0o755)
+        self.env.pop('CUDA_VISIBLE_DEVICES', None)
+        self.env.pop('SUBTITLE_MAX_JOBS', None)
+        self.free.write_text('8000')
+        first, second = self.job('pro'), self.job('pro')
+        service = self.worker('--drain')
+        self.wait(lambda: (first / 'starts').exists() and (second / 'starts').exists())
+        gpus_used = {(first / 'gpu_seen').read_text(), (second / 'gpu_seen').read_text()}
+        self.assertEqual(gpus_used, {'GPU-card-0', 'GPU-card-1'})
+        (first / 'release').touch()
+        (second / 'release').touch()
+        self.assertEqual(service.wait(timeout=6), 0)
+        self.assertTrue(all(self.state(f) == 'done' for f in (first, second)))
+        r1 = json.loads(self.runs(first)[0]['reservation_json'])
+        r2 = json.loads(self.runs(second)[0]['reservation_json'])
+        self.assertEqual({r1['gpu_uuid'], r2['gpu_uuid']}, {'GPU-card-0', 'GPU-card-1'})
+
 
 class ResourceTests(unittest.TestCase):
     def test_subtracts_unconsumed_reservations_from_observed_free_resources(self):
@@ -235,6 +270,21 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual((own['job_gpu_mib'], own['job_rss_mib'], own['job_cpu_pct']), (3400, 210, 128))
         gpu['processes'][100021] = 200
         self.assertIsNone(job_sample(snap, 10)['job_gpu_mib'])
+
+    def test_remaining_for_gpu_isolates_vram_per_card(self):
+        from resources import remaining_for_gpu
+
+        g0 = dict(uuid='GPU-0', total=16000, free=10000, util=10, processes={})
+        g1 = dict(uuid='GPU-1', total=16000, free=12000, util=5, processes={})
+        snap = dict(gpu=g0, gpus=[g0, g1], free=dict(gpu_mib=12000, ram_mib=20000, cpu_cores=16, disk_mib=50000))
+        margin = dict(gpu_mib=500, ram_mib=1000, cpu_cores=0, disk_mib=100)
+        running = [(dict(gpu_uuid='GPU-0', gpu_mib=6000, ram_mib=4000, cpu_cores=0, disk_mib=1000),
+                    dict(job_gpu_mib=1000, job_rss_mib=1000, job_cpu_pct=0, job_disk_growth_mib=0))]
+        b0 = remaining_for_gpu(snap, margin, running, g0)
+        b1 = remaining_for_gpu(snap, margin, running, g1)
+        self.assertEqual(b0['gpu_mib'], 4500)
+        self.assertEqual(b1['gpu_mib'], 11500)
+        self.assertEqual(b0['ram_mib'], b1['ram_mib'])
 
 
 if __name__ == '__main__':

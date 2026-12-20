@@ -15,7 +15,7 @@ import sys
 import time
 import uuid
 
-from resources import KEYS, LABELS, Probe, Settings, job_sample, remaining, working_mib
+from resources import KEYS, LABELS, Probe, Settings, job_sample, remaining, remaining_for_gpu, working_mib
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = '''
@@ -103,7 +103,8 @@ def execute(directory, run_id, lease):
         command = [str(python), '-u', str(ROOT / 'php/inference/run.py'), str(folder), mode]
         oom = False
         with (folder / 'worker.log').open('a', encoding='utf8', buffering=1) as log:
-            print(f'\n[{run_id}] {mode} pid={os.getpid()}', file=log)
+            gpu_tag = f' gpu={reserve["gpu_uuid"]}' if reserve.get('gpu_uuid') and reserve.get('gpu_mib') else ''
+            print(f'\n[{run_id}] {mode} pid={os.getpid()}{gpu_tag}', file=log)
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, errors='replace', env=env, pass_fds=(lease,)) as proc:
                 for line in proc.stdout:
@@ -189,9 +190,9 @@ class Scheduler:
         self.disk_samples = {key: sample for key, sample in self.disk_samples.items() if key in ids}
         for row in rows:
             group = row['runner_pid']
-            sample = job_sample(snapshot, group)
             run = attempt_dir(self.dir, row)
             reserve = json.loads(row['reservation_json'])
+            sample = job_sample(snapshot, group, gpu_uuid=reserve.get('gpu_uuid'))
             disk_ts, disk = self.disk_samples.get(row['run_id'], (0, None))
             if sample['ts'] - disk_ts >= 5:
                 disk = working_mib(self.dir / row['job_id'])
@@ -226,7 +227,7 @@ class Scheduler:
             self.orphans.pop(row['run_id'], None)
         return live
 
-    def start(self, job, reserve, active, snapshot, skipped):
+    def start(self, job, reserve, active, snapshot, skipped, selected_gpu=None):
         run_id = uuid.uuid4().hex
         job_id = job['id']
         if Path(job_id).name != job_id or job_id in ('.', '..'):
@@ -240,12 +241,14 @@ class Scheduler:
                 self.db.execute("UPDATE jobs SET state='failed',stage='处理失败',error='找不到任务目录' WHERE id=?", (job_id,))
             return None
         run.mkdir(parents=True)
+        gpu_info = selected_gpu if selected_gpu is not None else snapshot['gpu']
+        gpu_uuid = gpu_info.get('uuid') if reserve.get('gpu_mib') else None
         cpu_ids = []
         if reserve.get('cpu_cores', 0) > 0:
             claimed = {cpu for _, r, _ in active for cpu in r.get('cpu_ids', [])}
             available = [cpu for cpu in self.probe.allowed if cpu not in claimed]
             cpu_ids = (available or self.probe.allowed[:1])[:max(1, math.ceil(reserve['cpu_cores']))]
-        reserve = dict(reserve, gpu_uuid=snapshot['gpu']['uuid'], start_work_mib=working_mib(folder),
+        reserve = dict(reserve, gpu_uuid=gpu_uuid, start_work_mib=working_mib(folder),
                        cpu_ids=cpu_ids)
         stamp = time.time()
         queued_at = job['queued_at'] if 'queued_at' in job.keys() and job['queued_at'] else job['created']
@@ -256,7 +259,14 @@ class Scheduler:
                                         (job_id,))
                 if not claim.rowcount:
                     return None
-                overlap = self.db.execute('UPDATE job_runs SET overlapped=1 WHERE finished_at IS NULL').rowcount
+                same_gpu_runs = [
+                    row['run_id'] for row, r, _ in active
+                    if not gpu_uuid or not r.get('gpu_uuid') or r.get('gpu_uuid') == gpu_uuid
+                ]
+                overlap = len(same_gpu_runs)
+                if same_gpu_runs:
+                    marks = ','.join('?' for _ in same_gpu_runs)
+                    self.db.execute(f'UPDATE job_runs SET overlapped=1 WHERE run_id IN ({marks})', same_gpu_runs)
                 self.db.execute('''INSERT INTO job_runs(run_id,job_id,queued_at,started_at,reservation_json,exclusive,overlapped)
                                    VALUES(?,?,?,?,?,?,?)''',
                                 (run_id, job_id, queued_at, stamp, json.dumps(reserve), job['exclusive'], bool(overlap)))
@@ -266,7 +276,7 @@ class Scheduler:
             try:
                 append_json(run / 'stages.jsonl', dict(stage='queue_wait', started_at=queued_at, finished_at=stamp,
                                                        duration_seconds=max(0, stamp-queued_at), pid=os.getpid(), ok=True))
-                append_json(run / 'metrics.jsonl', job_sample(snapshot, None))
+                append_json(run / 'metrics.jsonl', job_sample(snapshot, None, gpu_uuid=gpu_uuid))
                 with (folder / 'worker.log').open('ab') as log:
                     proc = subprocess.Popen([sys.executable, __file__, '--work', run_id, '--lease-fd', str(lease.fileno())],
                                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=log,
@@ -286,18 +296,50 @@ class Scheduler:
                    ORDER BY exclusive DESC, coalesce(queued_at,created), jobs.rowid""").fetchall()
 
     def admit(self, pending, active, snapshot):
-        if len(active) >= self.settings.max_jobs or any(row['exclusive'] for row, _, _ in active):
+        gpus = snapshot.get('gpus') or ([snapshot['gpu']] if snapshot['gpu'].get('uuid') else [])
+        per_gpu_cap = self.settings.max_jobs
+        global_cap = per_gpu_cap if self.settings.max_jobs_explicit else per_gpu_cap * max(1, len(gpus))
+        if len(active) >= global_cap:
             return None
-        budget = remaining(snapshot['free'], self.settings.margin, [(r, usage) for _, r, usage in active])
+        active_pairs = [(r, usage) for _, r, usage in active]
         skipped = []
         for job in pending:
-            if job['exclusive'] and active:
-                return None
             reserve = self.settings.estimate(self.dir / job['id'], job['mode'])
-            blocked = [key for key in KEYS if reserve[key] > budget[key]]
+            selected_gpu = None
+            blocked = []
+            if reserve['gpu_mib'] == 0:
+                if (job['exclusive'] and active) or any(row['exclusive'] for row, _, _ in active):
+                    return None
+                budget = remaining_for_gpu(snapshot, self.settings.margin, active_pairs, None)
+                blocked = [key for key in KEYS if reserve[key] > budget[key]]
+            else:
+                candidates = []
+                best_blocked = None
+                for gpu in gpus:
+                    gpu_active = [(row, r, u) for row, r, u in active if r.get('gpu_uuid') == gpu['uuid']]
+                    if any(row['exclusive'] for row, _, _ in gpu_active):
+                        continue
+                    if job['exclusive'] and gpu_active:
+                        continue
+                    if len(gpu_active) >= per_gpu_cap:
+                        continue
+                    budget = remaining_for_gpu(snapshot, self.settings.margin, active_pairs, gpu)
+                    missing = [key for key in KEYS if reserve[key] > budget[key]]
+                    if not missing:
+                        # Prefer the least-loaded GPU first, then the one with more remaining VRAM.
+                        candidates.append((len(gpu_active), -budget['gpu_mib'], gpu))
+                    elif best_blocked is None or len(missing) < len(best_blocked):
+                        best_blocked = missing
+                if candidates:
+                    candidates.sort(key=lambda item: (item[0], item[1]))
+                    selected_gpu = candidates[0][2]
+                else:
+                    if job['exclusive'] and active:
+                        return None
+                    blocked = best_blocked or ['gpu_mib']
             if not blocked:
                 try:
-                    return self.start(job, reserve, active, snapshot, skipped)
+                    return self.start(job, reserve, active, snapshot, skipped, selected_gpu=selected_gpu)
                 except OSError as exc:
                     opened = self.db.execute('SELECT run_id FROM job_runs WHERE job_id=? AND finished_at IS NULL',
                                              (job['id'],)).fetchone()

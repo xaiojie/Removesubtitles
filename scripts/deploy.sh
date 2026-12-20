@@ -20,9 +20,9 @@ RemoveSubtitles Linux 服务器部署
   --with-ltx                 额外安装 LTX，使用独立虚拟环境
   --with-api                 部署网页与 API 共用的三档推理队列，完整安装默认启用
   --without-api              仅部署自定义模型和实验功能所用的网页服务
-  --api-port PORT            单卡 PHP 接口端口（显式传入时切换为单卡模式）；监听地址沿用 --bind/--public-host
-  --gpu-ports SPEC           多卡端口映射，默认 0:8811,1:8812（8811 对应 GPU 0，8812 对应 GPU 1）
-  --cpu-cores N              可选，覆盖单任务 CPU 核心数（默认沿用调度器默认 4 核）
+  --api-port PORT            PHP 接口端口，默认 8810；监听地址沿用 --bind/--public-host
+  --gpu-ports SPEC           可选，多端口分卡模式（例如 0:8811,1:8812）；默认留空，由单端口 8810 自动多卡调度
+  --cpu-cores N              可选，覆盖单任务 CPU 核心数（默认不限制，由系统自动调度）
   --ltx-root PATH            LTX 源码、环境和模型目录
   --ltx-tasks subtitle|watermark|both
                              LTX 模型用途，默认 subtitle
@@ -99,7 +99,7 @@ PIP_URL=${PIP_INDEX_URL:-} TORCH_URL= HF_ENDPOINT= GITHUB_PREFIX=
 PORT=8765 BIND=127.0.0.1 PUBLIC_HOST= GPU=${CUDA_VISIBLE_DEVICES:-}
 PROPAINTER_DIR= DOWNLOAD_WORKERS=2
 PRESET=balanced WITH_LTX=0 LTX_DIR= LTX_TASKS=subtitle
-WITH_API=auto API_PORT=8811 API_GPU_PORTS=0:8811,1:8812 API_CPU_CORES=
+WITH_API=auto API_PORT=8810 API_GPU_PORTS= API_CPU_CORES=
 OFFLINE=0 WHEELHOUSE= SKIP_SYSTEM=0 YES=0 COMMAND=menu
 UPDATE_REF=main UPDATE_ARCHIVE= WAIT_IDLE=300
 BIND_SET=0 PUBLIC_SET=0 NETWORK_SET=0 PIP_SET=0 TORCH_SET=0 HF_SET=0 CUDA_SET=0

@@ -57,6 +57,7 @@ class Settings:
         self.margin = amounts(HEADROOM, data.get('headroom', {}))
         self.poll = numeric(data.get('poll_seconds', 1), 'poll_seconds', .05)
         self.bypasses = int(numeric(data.get('max_bypasses', 3), 'max_bypasses'))
+        self.max_jobs_explicit = 'SUBTITLE_MAX_JOBS' in os.environ or 'max_jobs' in data
         self.max_jobs = int(os.environ.get('SUBTITLE_MAX_JOBS', data.get('max_jobs', 3)))
         if self.max_jobs < 1:
             raise ValueError('SUBTITLE_MAX_JOBS must be at least 1')
@@ -146,28 +147,75 @@ def command_text(command):
         return None
 
 
-def gpu_snapshot():
-    target = os.environ.get('CUDA_VISIBLE_DEVICES', '0').split(',')[0].strip()
-    gpu = dict(uuid=None, total=0, free=0, util=None, processes=None)
-    if not target or target == '-1':
-        return gpu
-    prefix = ['nvidia-smi', '-i', target, '--format=csv,noheader,nounits']
+def _parse_gpu_rows(info, apps_by_uuid):
+    gpus = []
+    seen = set()
+    for line in info.splitlines():
+        if not line.strip():
+            continue
+        try:
+            uuid, total, free, util = (v.strip() for v in next(csv.reader([line])))
+            if uuid in seen:
+                continue
+            seen.add(uuid)
+            gpus.append(dict(
+                uuid=uuid,
+                total=int(total),
+                free=int(free),
+                util=int(util) if util.isdigit() else None,
+                processes=apps_by_uuid.get(uuid) if apps_by_uuid is not None else None,
+            ))
+        except (TypeError, ValueError, StopIteration):
+            continue
+    return gpus
+
+
+def _query_compute_apps(prefix):
+    details = command_text(prefix + ['--query-compute-apps=gpu_uuid,pid,used_gpu_memory'])
+    if details is None:
+        return None
+    by_uuid = {}
+    try:
+        for device, pid, mib in csv.reader(details.splitlines()):
+            by_uuid.setdefault(device.strip(), {})[int(pid)] = int(mib)
+    except ValueError:
+        return None
+    return by_uuid
+
+
+def gpu_snapshots():
+    raw = os.environ.get('CUDA_VISIBLE_DEVICES')
+    if raw is not None:
+        targets = [part.strip() for part in raw.split(',') if part.strip()]
+        if not targets or targets == ['-1']:
+            return []
+        gpus = []
+        seen = set()
+        for target in targets:
+            if target == '-1':
+                continue
+            prefix = ['nvidia-smi', '-i', target, '--format=csv,noheader,nounits']
+            info = command_text(prefix + ['--query-gpu=uuid,memory.total,memory.free,utilization.gpu'])
+            if not info:
+                continue
+            apps_by_uuid = _query_compute_apps(prefix)
+            for entry in _parse_gpu_rows(info, apps_by_uuid):
+                if entry['uuid'] not in seen:
+                    seen.add(entry['uuid'])
+                    gpus.append(entry)
+        return gpus
+
+    prefix = ['nvidia-smi', '--format=csv,noheader,nounits']
     info = command_text(prefix + ['--query-gpu=uuid,memory.total,memory.free,utilization.gpu'])
     if not info:
-        return gpu
-    try:
-        uuid, total, free, util = (v.strip() for v in next(csv.reader(info.splitlines())))
-        gpu.update(uuid=uuid, total=int(total), free=int(free), util=int(util) if util.isdigit() else None)
-    except (TypeError, ValueError, StopIteration):
-        return gpu
-    details = command_text(prefix + ['--query-compute-apps=gpu_uuid,pid,used_gpu_memory'])
-    if details is not None:
-        try:
-            gpu['processes'] = {int(pid): int(mib) for device, pid, mib in csv.reader(details.splitlines())
-                                if device.strip() == uuid}
-        except ValueError:
-            gpu['processes'] = None
-    return gpu
+        return []
+    apps_by_uuid = _query_compute_apps(prefix)
+    return _parse_gpu_rows(info, apps_by_uuid)
+
+
+def gpu_snapshot():
+    gpus = gpu_snapshots()
+    return gpus[0] if gpus else dict(uuid=None, total=0, free=0, util=None, processes=None)
 
 
 @lru_cache(maxsize=1)
@@ -285,7 +333,8 @@ class Probe:
         return result
 
     def sample(self):
-        gpu = gpu_snapshot()
+        gpus = gpu_snapshots()
+        gpu = gpus[0] if gpus else dict(uuid=None, total=0, free=0, util=None, processes=None)
         now = time.monotonic()
         elapsed = max(.001, now - self.last)
         self.last = now
@@ -304,14 +353,18 @@ class Probe:
                     limit = int(quota[0]) / int(quota[1])
                     cpu = min(cpu, limit - (micros - self.previous_cgroup[base]) / elapsed / 1e6)
                 self.previous_cgroup[base] = micros
-        return dict(ts=time.time(), gpu=gpu, processes=processes,
-                    free=dict(zip(KEYS, (gpu['free'], mem_free, max(0, cpu), disk.free / MIB))),
-                    total=dict(zip(KEYS, (gpu['total'], mem_total, self.cores, disk.total / MIB))))
+        max_gpu_free = max((g['free'] for g in gpus), default=0)
+        max_gpu_total = max((g['total'] for g in gpus), default=0)
+        return dict(ts=time.time(), gpu=gpu, gpus=gpus, processes=processes,
+                    free=dict(zip(KEYS, (max_gpu_free, mem_free, max(0, cpu), disk.free / MIB))),
+                    total=dict(zip(KEYS, (max_gpu_total, mem_total, self.cores, disk.total / MIB))))
 
 
-def job_sample(snapshot, group):
+def job_sample(snapshot, group, gpu_uuid=None):
     procs = {pid: entry for pid, entry in snapshot['processes'].items() if entry[0] == group}
     gpu = snapshot['gpu']
+    if gpu_uuid:
+        gpu = next((g for g in snapshot.get('gpus', ()) if g.get('uuid') == gpu_uuid), gpu)
     apps = gpu['processes']
     # NVIDIA may expose host PIDs inside a PID namespace. Report an unverified attribution explicitly.
     unseen = apps is not None and any(pid not in snapshot['processes'] for pid in apps)
@@ -364,4 +417,19 @@ def remaining(free, margin, running):
                     cpu_cores=(sample.get('job_cpu_pct') or 0) / 100, disk_mib=sample.get('job_disk_growth_mib'))
         for k in KEYS:
             budget[k] -= max(0, reserve[k] - (used[k] or 0))
+    return {k: max(0, value) for k, value in budget.items()}
+
+
+def remaining_for_gpu(snapshot, margin, running, gpu_info):
+    """Host budget subtracts all active jobs; GPU VRAM budget subtracts only jobs on this GPU."""
+    host_free = dict(snapshot['free'], gpu_mib=gpu_info['free'] if gpu_info else 0)
+    budget = {k: host_free[k] - margin[k] for k in KEYS}
+    target_uuid = gpu_info.get('uuid') if gpu_info else None
+    for reserve, sample in running:
+        used = dict(gpu_mib=sample.get('job_gpu_mib'), ram_mib=sample.get('job_rss_mib'),
+                    cpu_cores=(sample.get('job_cpu_pct') or 0) / 100, disk_mib=sample.get('job_disk_growth_mib'))
+        for k in ('ram_mib', 'cpu_cores', 'disk_mib'):
+            budget[k] -= max(0, reserve[k] - (used[k] or 0))
+        if target_uuid and reserve.get('gpu_uuid') == target_uuid:
+            budget['gpu_mib'] -= max(0, reserve['gpu_mib'] - (used['gpu_mib'] or 0))
     return {k: max(0, value) for k, value in budget.items()}

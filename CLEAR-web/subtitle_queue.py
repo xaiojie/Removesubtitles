@@ -34,7 +34,7 @@ class SubtitleQueue:
         host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(host, host)
         if ':' in host:
             host = f'[{host}]'
-        default_url = f"http://{host}:{settings.get('port', 8811)}"
+        default_url = f"http://{host}:{settings.get('port', 8810)}"
         self.base = urlsplit(os.environ.get('SUBTITLE_API_URL') or default_url)
         self.data = Path(os.environ.get('SUBTITLE_DATA_DIR') or settings.get('data') or workspace / 'php/var')
         self.token_file = Path(os.environ.get('SUBTITLE_API_TOKEN_FILE') or directory / 'api.token')

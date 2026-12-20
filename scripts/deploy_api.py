@@ -196,7 +196,7 @@ def start(root, state, settings, services=SERVICES):
             ready = 'worker' not in services or ((data / 'queue.sqlite').is_file() and worker_busy(data))
             try:
                 if ready and ('http' not in services or catalog(settings)):
-                    gpu_label = f'GPU {settings["gpu"]} ' if settings.get('gpu') != '' else ''
+                    gpu_label = f'GPU {settings["gpu"]} ' if settings.get('gpu') else '自动多卡调度 '
                     cpu_label = f'，CPU 核数 {settings["cpu_cores"]}' if settings.get('cpu_cores') is not None else ''
                     print(f'PHP 服务已就绪 {gpu_label}{bind}，接口 /api/modes（内部免鉴权{cpu_label}）')
                     return
@@ -367,7 +367,7 @@ def main(argv):
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--wait', type=int, default=300)
     parser.add_argument('--bind', default='127.0.0.1')
-    parser.add_argument('--port', type=int, default=8811)
+    parser.add_argument('--port', type=int, default=8810)
     parser.add_argument('--gpu', default='')
     parser.add_argument('--gpu-ports', default='')
     parser.add_argument('--cpu-cores', type=float, default=None)
