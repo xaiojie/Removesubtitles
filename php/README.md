@@ -19,11 +19,10 @@ bash scripts/deploy.sh all --components both --with-api --network auto --yes
 bash scripts/deploy.sh api-status
 ```
 
-默认接口地址为 `http://127.0.0.1:8810`。首次启动会生成令牌并写入仅部署用户可读写的 `.deploy/api/api.token`，后续启动和源码升级复用该令牌。以下命令可查询已部署的档位。
+默认接口地址为 `http://127.0.0.1:8810`，面向内部调用，无需 Bearer Token。以下命令可查询已部署的档位。
 
 ```bash
-export SUBTITLE_API_TOKEN="$(cat .deploy/api/api.token)"
-curl -fsS -H "Authorization: Bearer ${SUBTITLE_API_TOKEN}" http://127.0.0.1:8810/api/modes
+curl -fsS http://127.0.0.1:8810/api/modes
 ```
 
 只管理 PHP 服务可使用 `api-start`、`api-status`、`api-stop`。后台进程支持断开 SSH 后继续运行。机器重启后执行 `api-start`。接口和队列日志分别在 `.deploy/api/http/service.log`、`.deploy/api/worker/service.log`。网页提交的三档任务和直接提交的 API 任务都进入该队列，每个视频有独立任务 ID。LTX 测试、MuseTalk 和显式自定义模型调用沿用网页服务的处理路径。[调度配置与资源记录](../docs/queue-scheduling.md)
@@ -34,8 +33,6 @@ curl -fsS -H "Authorization: Bearer ${SUBTITLE_API_TOKEN}" http://127.0.0.1:8810
 | --- | --- |
 | `SUBTITLE_DATA_DIR` | 默认为 `php/var/`。网页、PHP 接口和队列须共享该目录及读写权限，保存 SQLite、原片、阶段文件和结果，预留磁盘空间。 |
 | `SUBTITLE_API_URL` | 网页后端访问 PHP 服务的地址。部署脚本管理时自动从 `.deploy/api/settings.json` 读取监听地址、端口和数据目录。手动部署若使用 8801，可设置为 `http://127.0.0.1:8801`。 |
-| `SUBTITLE_API_TOKEN_FILE` | 网页后端读取令牌的路径，默认为 `.deploy/api/api.token`。浏览器通过同源网页接口访问。 |
-| `SUBTITLE_API_TOKEN` | 接口密钥。一键部署自动配置，手动启动可自设。设置后所有接口都要求 `Authorization: Bearer <token>`。 |
 | `CLEAR_PYTHON`、`CLEAR_WORKSPACE` | Pro 和 Max 使用的绝对解释器路径、模型工作目录。默认分别为仓库内的 `.venv/bin/python` 和仓库根目录。 |
 | `PROPAINTER_ROOT`、`PROPAINTER_PYTHON` | ProPainter 源码和权重目录、解释器。默认使用仓库内的 `ProPainter/` 和 Pro 使用的解释器。 |
 | `VSR_PYTHON`、`VSR_MODEL_DIR` | 默认使用 `video-subtitle-remover/.venv/bin/python` 和 `video-subtitle-remover/backend/models/`。 |
@@ -58,23 +55,22 @@ curl -fsS -H "Authorization: Bearer ${SUBTITLE_API_TOKEN}" http://127.0.0.1:8810
 
 ```bash
 BASE=http://127.0.0.1:8810
-AUTH=(-H "Authorization: Bearer ${SUBTITLE_API_TOKEN}")
-curl -sS "${AUTH[@]}" "$BASE/api/modes"
+curl -sS "$BASE/api/modes"
 
-curl -sS "${AUTH[@]}" "$BASE/api/jobs" \
+curl -sS "$BASE/api/jobs" \
   -F 'video=@./片段.mp4' -F 'mode=pro' \
   -F 'regions=[{"type":"subtitle","roi":[261,622,970,718]},{"type":"watermark","roi":[1015,531,1275,720]}]'
 
 # 把返回的 id 填入变量
 ID='替换为返回的任务ID'
-curl -sS "${AUTH[@]}" "$BASE/api/jobs/$ID"
+curl -sS "$BASE/api/jobs/$ID"
 # state 为 done 时下载
-curl -fS "${AUTH[@]}" "$BASE/api/jobs/$ID/output" -o '片段_处理后.mp4'
+curl -fS "$BASE/api/jobs/$ID/output" -o '片段_处理后.mp4'
 # state 为 failed 时可重试
-curl -sS -X POST "${AUTH[@]}" "$BASE/api/jobs/$ID/retry"
+curl -sS -X POST "$BASE/api/jobs/$ID/retry"
 ```
 
-网页后端转交 PHP 时自动读取服务端 Bearer 令牌。通过任一入口提交后，`GET /api/jobs/{id}` 均可读取 `submitted_via`、`resolved_plan` 和进度。任务在创建时冻结档位版本、配置文件 SHA-256、按选区筛选的执行阶段及具体参数。重试沿用原始快照。推理启动后，`execution` 提供本次使用的参数和入口程序校验值。队列支持时，附带 `run_id`、`queue_wait_seconds` 和 `elapsed_seconds`。旧任务的冻结配置可能为空。
+通过网页或 API 任一入口提交后，`GET /api/jobs/{id}` 均可读取 `submitted_via`、`resolved_plan` 和进度。任务在创建时冻结档位版本、配置文件 SHA-256、按选区筛选的执行阶段及具体参数。重试沿用原始快照。推理启动后，`execution` 提供本次使用的参数和入口程序校验值。队列支持时，附带 `run_id`、`queue_wait_seconds` 和 `elapsed_seconds`。旧任务的冻结配置可能为空。
 
 提交时可传 `catalog_sha256` 校验选择档位时看到的版本，版本过期返回 409。网页上传时也会传 `dimensions`，与 PHP 从视频读取的显示尺寸不符会返回 422。浏览器可在网页服务的 `/api/jobs/{id}/output?inline=1` 播放，在同一网址去掉查询参数可下载成片。网页服务的 `POST /api/jobs/{id}/comparison` 生成左右对比，同一路径的 GET 返回生成状态和下载地址。
 

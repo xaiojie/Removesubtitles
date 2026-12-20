@@ -79,10 +79,10 @@ def launch(directory, command, env, cwd):
         raise
 
 
-def catalog(settings, token):
+def catalog(settings, _token=None):
     host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(settings['bind'], settings['bind'])
     url = 'http://' + address(host, settings['port']) + '/api/modes'
-    request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
+    request = urllib.request.Request(url)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(request, timeout=1) as response:
         modes = json.load(response)
@@ -97,7 +97,6 @@ def start(root, state, settings, services=SERVICES):
         raise RuntimeError('运行中的 API 使用另一组配置，请执行 api-stop 后再以新配置启动。')
     data = Path(settings['data'])
     data.mkdir(parents=True, exist_ok=True)
-    token = token_for(state)
     php = shutil.which('php')
     if not php:
         raise ValueError('未安装 PHP CLI')
@@ -146,17 +145,15 @@ def start(root, state, settings, services=SERVICES):
     try:
         for name in services:
             if name not in existing:
-                environment = (
-                    dict(env, SUBTITLE_API_TOKEN=token, PHP_CLI_SERVER_WORKERS='4') if name == 'http' else env
-                )
+                environment = dict(env, PHP_CLI_SERVER_WORKERS='4') if name == 'http' else env
                 processes[name] = launch(state / name, commands[name], environment, root)
         for _ in range(60):
             if any(p.poll() is not None for p in processes.values()):
                 break
             ready = 'worker' not in services or ((data / 'queue.sqlite').is_file() and worker_busy(data))
             try:
-                if ready and ('http' not in services or catalog(settings, token)):
-                    print(f'PHP 服务已就绪 {bind}，接口 /api/modes，令牌文件 {state / "api.token"}')
+                if ready and ('http' not in services or catalog(settings)):
+                    print(f'PHP 服务已就绪 {bind}，接口 /api/modes（内部免鉴权）')
                     return
             except (OSError, ValueError):
                 pass

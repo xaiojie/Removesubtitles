@@ -91,11 +91,6 @@ try {
     header('Cache-Control: no-store');
     $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
     $method = $_SERVER['REQUEST_METHOD'];
-    $key = getenv('SUBTITLE_API_TOKEN');
-    if ($key !== false && $key !== '' && !hash_equals('Bearer ' . $key, $_SERVER['HTTP_AUTHORIZATION'] ?? '')) {
-        header('WWW-Authenticate: Bearer');
-        respond(401, ['error' => '需要有效的 Bearer token']);
-    }
     if ($path === '/api/modes' && $method === 'GET') {
         respond(200, productCatalog());
     }

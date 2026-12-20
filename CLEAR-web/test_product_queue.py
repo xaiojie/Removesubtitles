@@ -128,8 +128,6 @@ def test_same_capability_checks_and_stale_catalog(queue, monkeypatch):
     assert status == browser.status_code == 422 and direct['error'] == browser.json['error']
     assert upload_web(client, source, [SUB], 'pro', catalog_sha256='obsolete').status_code == 409
     assert upload_web(client, source, [SUB], 'pro', inference='{"steps":1}').status_code == 422
-    monkeypatch.setenv('SUBTITLE_API_TOKEN', 'invalid')
-    assert client.get('/api/modes').status_code == 503
     assert not list(data.glob('*/request.json'))
 
 

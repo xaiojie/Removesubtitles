@@ -101,9 +101,9 @@ class CacheCleanupTests(unittest.TestCase):
                     os.utime(p, (ts, ts))
         return folder
 
-    def test_auth_required_for_cache_endpoints(self):
-        self.assertEqual(self.request('GET', '/api/cache', auth=False)[0], 401)
-        self.assertEqual(self.request('POST', '/api/cache/cleanup', {}, auth=False)[0], 401)
+    def test_cache_endpoints_work_without_bearer_token(self):
+        self.assertEqual(self.request('GET', '/api/cache', auth=False)[0], 200)
+        self.assertEqual(self.request('POST', '/api/cache/cleanup', {'dry_run': True}, auth=False)[0], 200)
 
     def test_intermediates_cleanup_keeps_outputs_and_source(self):
         done_id = 'a' * 32

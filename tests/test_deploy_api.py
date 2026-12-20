@@ -188,19 +188,11 @@ class ApiDeploymentTests(unittest.TestCase):
                     self.assertEqual(
                         pids, [deploy_helper.service_record(state / n)['pid'] for n in deploy_api.SERVICES]
                     )
-                    self.assertEqual((state / 'api.token').stat().st_mode & 0o777, 0o600)
                     url = f'http://127.0.0.1:{port}/api/modes'
-                    with self.assertRaises(urllib.error.HTTPError) as error:
-                        urllib.request.urlopen(url, timeout=2)
-                    self.assertEqual(error.exception.code, 401)
-                    token = (state / 'api.token').read_text()
-                    req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
-                    with urllib.request.urlopen(req, timeout=3) as response:
+                    with urllib.request.urlopen(url, timeout=3) as response:
                         self.assertEqual(json.load(response)['default'], 'pro')
                     with deploy_api.drain(root / 'data', 1, deploy_api.SERVICES):
-                        post = urllib.request.Request(
-                            url.replace('/modes', '/jobs'), data=b'', headers=req.headers
-                        )
+                        post = urllib.request.Request(url.replace('/modes', '/jobs'), data=b'')
                         with self.assertRaises(urllib.error.HTTPError) as error:
                             urllib.request.urlopen(post, timeout=3)
                         self.assertEqual(error.exception.code, 503)
@@ -218,7 +210,6 @@ class ApiDeploymentTests(unittest.TestCase):
                     self.assertFalse(deploy_api.active(state))
                     deploy_api.main(['start', *args])
                     self.assertEqual(deploy_api.active(state), list(deploy_api.SERVICES))
-                    self.assertEqual((state / 'api.token').read_text(), token)
                 finally:
                     for name in reversed(deploy_api.active(state)):
                         deploy_helper.stop_service(state / name)

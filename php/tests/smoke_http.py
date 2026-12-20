@@ -83,11 +83,7 @@ def main():
             assert {k: v['label'] for k, v in modes['modes'].items()} == {
                 'lite': 'Lite · 快速', 'pro': 'Pro · 标准', 'max': 'Max · 增加'
             }
-            try:
-                urllib.request.urlopen(base + '/api/modes', timeout=5)
-                raise AssertionError('unauthenticated request succeeded')
-            except urllib.error.HTTPError as error:
-                assert error.code == 401
+            assert json.loads(urllib.request.urlopen(base + '/api/modes', timeout=5).read())['default'] == 'pro'
             src = temp / 'blank.mp4'
             subprocess.run(
                 [
