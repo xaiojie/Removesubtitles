@@ -50,6 +50,9 @@ curl -fsS -H "Authorization: Bearer ${SUBTITLE_API_TOKEN}" http://127.0.0.1:8810
 | `GET /api/jobs/{id}` | 查询状态 | 200，含 `state`、`percent`（0–100）、`stage`、`error` 和 `output_url` |
 | `GET /api/jobs/{id}/output` | 下载处理后的 MP4，保留音轨 | 200，文件名为「原视频名_处理后.mp4」 |
 | `POST /api/jobs/{id}/retry` | 将失败任务重新排队，复用已上传的视频 | 202，沿用同一个 ID |
+| `DELETE /api/jobs/{id}` | 删除单个已完成或失败任务及其缓存文件 | 200，含 `id`、`deleted`、`freed_bytes`、`freed_mb` |
+| `GET /api/cache` | 查询当前任务目录缓存占用和各状态任务数 | 200，含 `counts`、`total_mb`、`cleanable_mb`、`intermediates_mb`、`disk_free_mb` |
+| `POST /api/cache/cleanup` | 批量清理历史任务缓存（自动跳过排队中与运行中的任务） | 200，含 `deleted_jobs`、`cleaned_jobs`、`deleted_orphans`、`skipped_active`、`freed_mb` |
 
 提交使用 `multipart/form-data`。文件字段为 `video`，档位字段为 `mode`，可选 `lite`、`pro`、`max`，省略时使用 `pro`。`regions` 是一个 JSON 数组。每个元素的 `type` 取 `subtitle` 或 `watermark`，`roi` 为显示画面的原像素坐标 `[左, 上, 右, 下]`，左上角为原点，右、下边界不包含在框内。浏览器预览若缩放过，需要换算回视频显示尺寸。Lite 只接受字幕选区。以下例子使用一段 1280×720 视频。
 

@@ -301,6 +301,29 @@ def product_modes():
     return jsonify(catalog), status
 
 
+@app.get('/api/cache')
+def cache_info():
+    result, code = SubtitleQueue(WORKSPACE).json_request('GET', '/api/cache')
+    return jsonify(result), code
+
+
+@app.post('/api/cache/cleanup')
+def cache_cleanup():
+    if request.headers.get('Origin', request.host_url.rstrip('/')) != request.host_url.rstrip('/'):
+        abort(403)
+    payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {**request.args.to_dict(), **request.form.to_dict()}
+    elif not isinstance(payload, dict):
+        return jsonify(error='请求体需要 JSON 对象。'), 400
+    encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    result, code = SubtitleQueue(WORKSPACE).json_request(
+        'POST', '/api/cache/cleanup', body=encoded,
+        headers={'Content-Type': 'application/json', 'Content-Length': str(len(encoded))},
+    )
+    return jsonify(result), code
+
+
 @app.errorhandler(QueueError)
 def queue_error(error):
     return jsonify(error=str(error)), error.status
@@ -521,6 +544,16 @@ def status(job_id):
                  and (config.get('engine') != 'musetalk' or (folder / 'source.audio').is_file()))
     return jsonify(state)
 
+
+
+@app.delete('/api/jobs/<job_id>')
+def delete_job(job_id):
+    if request.headers.get('Origin', request.host_url.rstrip('/')) != request.host_url.rstrip('/'):
+        abort(403)
+    if not re.fullmatch(r'[0-9a-f]{32}', job_id):
+        return jsonify(error='任务不存在。'), 404
+    result, code = SubtitleQueue(WORKSPACE).json_request('DELETE', f'/api/jobs/{job_id}')
+    return jsonify(result), code
 
 
 @app.post("/api/jobs/<job_id>/retry")

@@ -202,3 +202,25 @@ def test_old_sqlite_queue_migrates_and_retries_without_inventing_a_frozen_plan(q
     assert client.post(path + '/retry').status_code == 202
     assert client.get(path).json['queued_at'] > 10
     assert json.loads((folder / 'request.json').read_text()) == original
+
+
+def test_web_forwards_cache_summary_cleanup_and_job_deletion(queue):
+    client, _, data, source = queue
+    first = upload_web(client, source, [SUB], 'lite').json['id']
+    second = upload_web(client, source, [SUB], 'lite').json['id']
+    active = upload_web(client, source, [SUB], 'lite').json['id']
+    with sqlite3.connect(data / 'queue.sqlite') as db:
+        db.execute("UPDATE jobs SET state='done' WHERE id IN (?, ?)", (first, second))
+    summary = client.get('/api/cache')
+    assert summary.status_code == 200
+    assert summary.json['counts']['done'] == 2 and summary.json['counts']['queued'] == 1
+    assert client.delete(f'/api/jobs/{active}').status_code == 409
+    deleted = client.delete(f'/api/jobs/{first}')
+    assert deleted.status_code == 200 and deleted.json['deleted'] is True
+    assert not (data / first).exists()
+    cleaned = client.post('/api/cache/cleanup', json={'scope': 'finished'})
+    assert cleaned.status_code == 200
+    assert cleaned.json['deleted_jobs'] == [second]
+    assert cleaned.json['skipped_active'] == [active]
+    assert not (data / second).exists()
+    assert (data / active).is_dir()

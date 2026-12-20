@@ -99,6 +99,22 @@ try {
     if ($path === '/api/modes' && $method === 'GET') {
         respond(200, productCatalog());
     }
+    if ($path === '/api/cache' && $method === 'GET') {
+        respond(200, cacheSummary());
+    }
+    if ($path === '/api/cache/cleanup' && $method === 'POST') {
+        $params = array_merge($_GET, $_POST);
+        $rawBody = file_get_contents('php://input');
+        if (is_string($rawBody) && trim($rawBody) !== ''
+            && stripos($_SERVER['CONTENT_TYPE'] ?? '', 'application/json') !== false) {
+            $decoded = json_decode($rawBody, true);
+            if (!is_array($decoded)) {
+                respond(400, ['error' => '请求体不是有效的 JSON 对象']);
+            }
+            $params = array_merge($params, $decoded);
+        }
+        respond(200, cleanupCache($params));
+    }
     if ($method === 'POST' && ($path === '/api/jobs' || str_ends_with($path, '/retry'))) {
         // Hold until submission commits. Maintenance takes the exclusive lock before draining.
         $submission = fopen(dataDir() . '/submissions.lock', 'c');
@@ -154,6 +170,19 @@ try {
             }
         }
         respond(200, $job);
+    }
+    if ($action === '' && $method === 'DELETE') {
+        try {
+            respond(200, deleteSingleJob($id));
+        } catch (RuntimeException $e) {
+            if ($e->getMessage() === 'JOB_NOT_FOUND') {
+                respond(404, ['error' => '任务不存在']);
+            }
+            if ($e->getMessage() === 'JOB_ACTIVE') {
+                respond(409, ['error' => '正在排队或处理中的任务不能删除']);
+            }
+            throw $e;
+        }
     }
     if ($action === '/retry' && $method === 'POST') {
         $update = query("UPDATE jobs SET state='queued', queued_at=?, percent=0, stage='等待重试', error=NULL WHERE id=? AND state='failed'", [microtime(true), $id]);
