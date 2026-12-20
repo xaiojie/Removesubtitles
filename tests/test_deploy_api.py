@@ -243,3 +243,52 @@ class ApiDeploymentTests(unittest.TestCase):
                 deploy_helper.update_project(opts)
             self.assertEqual(start.call_count, 2)
             self.assertEqual((root / 'php/public/index.php').read_text(), '<?php')
+
+    def test_multi_gpu_ports_and_cpu_cores_retire_legacy_port(self):
+        if not shutil.which('php'):
+            self.skipTest('PHP CLI is required')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shutil.copytree(ROOT / 'php', root / 'php')
+            state = root / '.deploy/api'
+            ports = []
+            for _ in range(3):
+                with socket.socket() as probe:
+                    probe.bind(('127.0.0.1', 0))
+                    ports.append(probe.getsockname()[1])
+            legacy_port, p0, p1 = ports
+            if not sys.platform.startswith('linux'):
+                for module in (deploy_api, deploy_helper):
+                    p = patch.object(module, 'process_ticks', process_identity)
+                    p.start()
+                    self.addCleanup(p.stop)
+            with patch.dict(os.environ, {'SUBTITLE_DATA_DIR': str(root / 'legacy-data')}):
+                try:
+                    deploy_api.main(['start', '--root', folder, '--port', str(legacy_port), '--wait', '0'])
+                    self.assertEqual(deploy_api.active(state), list(deploy_api.SERVICES))
+                    spec = f'0:{p0},1:{p1}'
+                    deploy_api.main([
+                        'start', '--root', folder, '--gpu-ports', spec, '--cpu-cores', '1', '--wait', '0',
+                    ])
+                    self.assertEqual(deploy_api.active(state), [])
+                    for gpu, port in (('0', p0), ('1', p1)):
+                        slot = state / f'gpu-{gpu}'
+                        self.assertEqual(deploy_api.active(slot), list(deploy_api.SERVICES))
+                        saved = json.loads((slot / 'settings.json').read_text())
+                        self.assertEqual(saved['gpu'], gpu)
+                        self.assertEqual(saved['port'], port)
+                        self.assertEqual(saved['cpu_cores'], 1)
+                        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/modes', timeout=3) as resp:
+                            self.assertEqual(json.load(resp)['default'], 'pro')
+                    sys.path.insert(0, str(ROOT / 'php/bin'))
+                    from resources import Settings
+                    with patch.dict(os.environ, {'SUBTITLE_CPU_CORES': '1'}):
+                        settings = Settings()
+                        self.assertEqual([settings.profiles[k]['cpu_cores'] for k in ('lite', 'clear', 'propainter')], [1, 1, 1])
+                    deploy_api.main(['stop', '--root', folder, '--gpu-ports', spec, '--wait', '0'])
+                    self.assertEqual(deploy_api.active(state / 'gpu-0'), [])
+                    self.assertEqual(deploy_api.active(state / 'gpu-1'), [])
+                finally:
+                    deploy_api.stop_instance(state, 0)
+                    for gpu in ('0', '1'):
+                        deploy_api.stop_instance(state / f'gpu-{gpu}', 0)

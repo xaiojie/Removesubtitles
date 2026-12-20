@@ -21,13 +21,20 @@ class SubtitleQueue:
             settings = json.loads((directory / 'settings.json').read_text(encoding='utf-8'))
         except FileNotFoundError:
             settings = {}
+            try:
+                cluster = json.loads((directory / 'cluster.json').read_text(encoding='utf-8'))
+                first = (cluster.get('instances') or [None])[0]
+                if first:
+                    settings = {'port': first['port'], 'data': first['data']}
+            except (FileNotFoundError, OSError, ValueError, KeyError, TypeError):
+                pass
         except (OSError, ValueError) as error:
             raise QueueError('无法读取字幕队列部署配置。') from error
         host = settings.get('bind', '127.0.0.1')
         host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(host, host)
         if ':' in host:
             host = f'[{host}]'
-        default_url = f"http://{host}:{settings.get('port', 8810)}"
+        default_url = f"http://{host}:{settings.get('port', 8811)}"
         self.base = urlsplit(os.environ.get('SUBTITLE_API_URL') or default_url)
         self.data = Path(os.environ.get('SUBTITLE_DATA_DIR') or settings.get('data') or workspace / 'php/var')
         self.token_file = Path(os.environ.get('SUBTITLE_API_TOKEN_FILE') or directory / 'api.token')

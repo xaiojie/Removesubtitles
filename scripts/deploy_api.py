@@ -24,6 +24,47 @@ def address(host, port):
     return f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
 
 
+def parse_gpu_ports(spec):
+    pairs = []
+    seen_gpus = set()
+    seen_ports = set()
+    for raw in spec.split(','):
+        item = raw.strip()
+        if not item:
+            continue
+        if ':' not in item:
+            raise ValueError(f'无效的 --gpu-ports 配置 {item!r}，应为 GPU编号:端口，例如 0:8811,1:8812')
+        gpu, port_text = (part.strip() for part in item.rsplit(':', 1))
+        if not gpu or not port_text.isdigit():
+            raise ValueError(f'无效的 --gpu-ports 配置 {item!r}')
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise ValueError(f'端口超出范围 1～65535：{port}')
+        if gpu in seen_gpus:
+            raise ValueError(f'重复的 GPU 配置：{gpu}')
+        if port in seen_ports:
+            raise ValueError(f'重复的端口配置：{port}')
+        seen_gpus.add(gpu)
+        seen_ports.add(port)
+        pairs.append((gpu, port))
+    if not pairs:
+        raise ValueError('--gpu-ports 至少需要一组 GPU编号:端口')
+    return pairs
+
+
+def cluster_instances(state):
+    path = state / 'cluster.json'
+    if not path.is_file():
+        return []
+    data = json.loads(path.read_text())
+    return data.get('instances', [])
+
+
+def slot_dir_name(gpu):
+    safe = ''.join(ch if ch.isalnum() or ch in ('-', '_') else '_' for ch in str(gpu))
+    return f'gpu-{safe}'
+
+
 def token_for(state):
     path = state / 'api.token'
     try:
@@ -115,6 +156,8 @@ def start(root, state, settings, services=SERVICES):
     env.pop('SUBTITLE_API_TOKEN', None)
     if settings['gpu']:
         env['CUDA_VISIBLE_DEVICES'] = settings['gpu']
+    if settings.get('cpu_cores') is not None:
+        env['SUBTITLE_CPU_CORES'] = str(settings['cpu_cores'])
     bind = address(settings['bind'], settings['port'])
     if 'http' in services and 'http' not in existing:
         family = socket.AF_INET6 if ':' in settings['bind'] else socket.AF_INET
@@ -153,7 +196,9 @@ def start(root, state, settings, services=SERVICES):
             ready = 'worker' not in services or ((data / 'queue.sqlite').is_file() and worker_busy(data))
             try:
                 if ready and ('http' not in services or catalog(settings)):
-                    print(f'PHP 服务已就绪 {bind}，接口 /api/modes（内部免鉴权）')
+                    gpu_label = f'GPU {settings["gpu"]} ' if settings.get('gpu') != '' else ''
+                    cpu_label = f'，CPU 核数 {settings["cpu_cores"]}' if settings.get('cpu_cores') is not None else ''
+                    print(f'PHP 服务已就绪 {gpu_label}{bind}，接口 /api/modes（内部免鉴权{cpu_label}）')
                     return
             except (OSError, ValueError):
                 pass
@@ -193,35 +238,127 @@ def drain(data, seconds, services):
         yield
 
 
+def stop_instance(state, wait):
+    services = active(state)
+    if not services:
+        return
+    saved = state / 'settings.json'
+    if saved.is_file():
+        settings = json.loads(saved.read_text())
+        with drain(Path(settings['data']), wait, services):
+            for name in reversed(services):
+                stop_service(state / name)
+    else:
+        for name in reversed(services):
+            stop_service(state / name)
+
+
+def print_instance_status(state, label=''):
+    services = active(state)
+    prefix = f'[{label}] ' if label else ''
+    for name in SERVICES:
+        print(f'{prefix}PHP', name, '运行中' if name in services else '已停止')
+    if 'http' in services and (state / 'settings.json').is_file():
+        settings = json.loads((state / 'settings.json').read_text())
+        cpu_note = f'，CPU 核数 {settings["cpu_cores"]}' if settings.get('cpu_cores') is not None else ''
+        print(f'{prefix}监听', address(settings['bind'], settings['port']), f'接口 /api/modes{cpu_note}')
+
+
 def manage(options):
     root = options.root.resolve()
     state = root / '.deploy/api'
-    services = active(state)
+    propainter = str((options.propainter_root or root / 'ProPainter').resolve())
+    cpu_cores = options.cpu_cores
+    if cpu_cores is not None:
+        if cpu_cores <= 0:
+            raise ValueError('--cpu-cores 必须大于 0')
+        if cpu_cores == int(cpu_cores):
+            cpu_cores = int(cpu_cores)
+
+    if options.gpu_ports:
+        pairs = parse_gpu_ports(options.gpu_ports)
+        if options.action == 'status':
+            for gpu, port in pairs:
+                print_instance_status(state / slot_dir_name(gpu), f'GPU {gpu}:{port}')
+            return
+        if options.action == 'stop':
+            stop_instance(state, options.wait)
+            seen = set()
+            for item in cluster_instances(state):
+                seen.add(Path(item['state']))
+                stop_instance(Path(item['state']), options.wait)
+            for gpu, _ in pairs:
+                slot_state = state / slot_dir_name(gpu)
+                if slot_state not in seen:
+                    stop_instance(slot_state, options.wait)
+            return
+        # start multi-GPU cluster: retire any legacy single-port (e.g. 8810) instance first
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stop_instance(state, options.wait)
+        wanted = {state / slot_dir_name(gpu) for gpu, _ in pairs}
+        for item in cluster_instances(state):
+            old_state = Path(item['state'])
+            if old_state not in wanted:
+                stop_instance(old_state, options.wait)
+        instances = []
+        started_states = []
+        try:
+            for gpu, port in pairs:
+                slot_state = state / slot_dir_name(gpu)
+                slot_data = (root / f'php/var-gpu{gpu}').resolve()
+                settings = {
+                    'bind': options.bind,
+                    'port': port,
+                    'gpu': gpu,
+                    'data': str(slot_data),
+                    'propainter': propainter,
+                }
+                if cpu_cores is not None:
+                    settings['cpu_cores'] = cpu_cores
+                if active(slot_state) and (slot_state / 'settings.json').is_file():
+                    if json.loads((slot_state / 'settings.json').read_text()) != settings:
+                        stop_instance(slot_state, options.wait)
+                start(root, slot_state, settings)
+                started_states.append(slot_state)
+                instances.append({'gpu': gpu, 'port': port, 'state': str(slot_state), 'data': str(slot_data)})
+        except BaseException:
+            for slot_state in reversed(started_states):
+                stop_instance(slot_state, 0)
+            raise
+        tmp = state / 'cluster.json.tmp'
+        tmp.write_text(json.dumps({'instances': instances}, ensure_ascii=False, indent=2))
+        tmp.replace(state / 'cluster.json')
+        return
+
+    saved_cluster = cluster_instances(state)
     if options.action == 'status':
-        for name in SERVICES:
-            print('PHP', name, '运行中' if name in services else '已停止')
-        if 'http' in services:
-            settings = json.loads((state / 'settings.json').read_text())
-            print('监听', address(settings['bind'], settings['port']), '接口 /api/modes')
+        if saved_cluster and not active(state):
+            for item in saved_cluster:
+                print_instance_status(Path(item['state']), f'GPU {item["gpu"]}:{item["port"]}')
+            return
+        print_instance_status(state)
         return
     if options.action == 'start':
+        for item in saved_cluster:
+            stop_instance(Path(item['state']), options.wait)
+        (state / 'cluster.json').unlink(missing_ok=True)
         data = Path(os.getenv('SUBTITLE_DATA_DIR') or root / 'php/var').resolve()
         settings = {
             'bind': options.bind,
             'port': options.port,
             'gpu': options.gpu,
             'data': str(data),
-            'propainter': str((options.propainter_root or root / 'ProPainter').resolve()),
+            'propainter': propainter,
         }
+        if cpu_cores is not None:
+            settings['cpu_cores'] = cpu_cores
         if (state / 'settings.json').exists() and not os.getenv('SUBTITLE_DATA_DIR'):
             settings['data'] = json.loads((state / 'settings.json').read_text())['data']
         start(root, state, settings)
         return
-    if services:
-        settings = json.loads((state / 'settings.json').read_text())
-        with drain(Path(settings['data']), options.wait, services):
-            for name in reversed(services):
-                stop_service(state / name)
+    stop_instance(state, options.wait)
+    for item in saved_cluster:
+        stop_instance(Path(item['state']), options.wait)
 
 
 def main(argv):
@@ -230,8 +367,10 @@ def main(argv):
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--wait', type=int, default=300)
     parser.add_argument('--bind', default='127.0.0.1')
-    parser.add_argument('--port', type=int, default=8810)
+    parser.add_argument('--port', type=int, default=8811)
     parser.add_argument('--gpu', default='')
+    parser.add_argument('--gpu-ports', default='')
+    parser.add_argument('--cpu-cores', type=float, default=None)
     parser.add_argument('--propainter-root', type=Path)
     manage(parser.parse_args(argv))
 

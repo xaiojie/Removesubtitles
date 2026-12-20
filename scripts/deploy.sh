@@ -9,7 +9,7 @@ RemoveSubtitles Linux 服务器部署
 用法  bash deploy.sh [命令] [选项]
 命令  menu | all | check | system | source | env | models | verify
       update | start | stop | restart | status
-      api-start | api-stop | api-status  单独管理三档 PHP 接口和队列
+      api-start | api-stop | api-restart | api-status  单独管理三档 PHP 接口和队列
       vsr-models [--mode all|lama|sttn-auto|sttn-det|opencv|propainter] [--detector mobile|server] [--list|--verify]
       vsr-install               安装独立的 VSR Web 服务，详见 video-subtitle-remover/README.md
 
@@ -20,7 +20,9 @@ RemoveSubtitles Linux 服务器部署
   --with-ltx                 额外安装 LTX，使用独立虚拟环境
   --with-api                 部署网页与 API 共用的三档推理队列，完整安装默认启用
   --without-api              仅部署自定义模型和实验功能所用的网页服务
-  --api-port PORT            PHP 接口端口，默认 8810；监听地址沿用 --bind/--public-host
+  --api-port PORT            单卡 PHP 接口端口（显式传入时切换为单卡模式）；监听地址沿用 --bind/--public-host
+  --gpu-ports SPEC           多卡端口映射，默认 0:8811,1:8812（8811 对应 GPU 0，8812 对应 GPU 1）
+  --cpu-cores N              每个推理任务分配的 CPU 核心数，默认 1
   --ltx-root PATH            LTX 源码、环境和模型目录
   --ltx-tasks subtitle|watermark|both
                              LTX 模型用途，默认 subtitle
@@ -97,7 +99,7 @@ PIP_URL=${PIP_INDEX_URL:-} TORCH_URL= HF_ENDPOINT= GITHUB_PREFIX=
 PORT=8765 BIND=127.0.0.1 PUBLIC_HOST= GPU=${CUDA_VISIBLE_DEVICES:-}
 PROPAINTER_DIR= DOWNLOAD_WORKERS=2
 PRESET=balanced WITH_LTX=0 LTX_DIR= LTX_TASKS=subtitle
-WITH_API=auto API_PORT=8810
+WITH_API=auto API_PORT=8811 API_GPU_PORTS=0:8811,1:8812 API_CPU_CORES=1
 OFFLINE=0 WHEELHOUSE= SKIP_SYSTEM=0 YES=0 COMMAND=menu
 UPDATE_REF=main UPDATE_ARCHIVE= WAIT_IDLE=300
 BIND_SET=0 PUBLIC_SET=0 NETWORK_SET=0 PIP_SET=0 TORCH_SET=0 HF_SET=0 CUDA_SET=0
@@ -108,14 +110,16 @@ fi
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        menu|all|check|system|source|env|models|verify|update|start|stop|restart|status|api-start|api-stop|api-status) COMMAND=$1; shift ;;
+        menu|all|check|system|source|env|models|verify|update|start|stop|restart|status|api-start|api-stop|api-restart|api-status) COMMAND=$1; shift ;;
         --dir) need_value "$@"; shift 2 ;;
         --components) need_value "$@"; COMPONENTS=$2; shift 2 ;;
         --preset) need_value "$@"; PRESET=$2; shift 2 ;;
         --with-ltx) WITH_LTX=1; shift ;;
         --with-api) WITH_API=1; shift ;;
         --without-api) WITH_API=0; shift ;;
-        --api-port) need_value "$@"; API_PORT=$2; shift 2 ;;
+        --api-port) need_value "$@"; API_PORT=$2; API_GPU_PORTS=; shift 2 ;;
+        --gpu-ports) need_value "$@"; API_GPU_PORTS=$2; shift 2 ;;
+        --cpu-cores) need_value "$@"; API_CPU_CORES=$2; shift 2 ;;
         --ltx-root) need_value "$@"; LTX_DIR=$2; shift 2 ;;
         --ltx-tasks) need_value "$@"; LTX_TASKS=$2; shift 2 ;;
         --network) need_value "$@"; NETWORK=$2; NETWORK_SET=1; shift 2 ;;
@@ -203,7 +207,7 @@ save_config() {
     acquire_install_lock
     mkdir -p "$STATE"
     local setting line
-    local settings=(COMPONENTS NETWORK PYTHON_BIN CUDA_WHEEL PIP_URL TORCH_URL HF_ENDPOINT GITHUB_PREFIX PORT BIND PUBLIC_HOST GPU PROPAINTER_DIR DOWNLOAD_WORKERS PRESET WITH_LTX LTX_DIR LTX_TASKS WITH_API API_PORT)
+    local settings=(COMPONENTS NETWORK PYTHON_BIN CUDA_WHEEL PIP_URL TORCH_URL HF_ENDPOINT GITHUB_PREFIX PORT BIND PUBLIC_HOST GPU PROPAINTER_DIR DOWNLOAD_WORKERS PRESET WITH_LTX LTX_DIR LTX_TASKS WITH_API API_PORT API_GPU_PORTS API_CPU_CORES)
     umask 077
     : > "$STATE/config.sh.tmp"
     if [[ -f "$STATE/config.sh" ]]; then
@@ -246,7 +250,10 @@ helper() {
 
 api_service() {
     boot_python
-    "$BOOT_PYTHON" "$ROOT/scripts/deploy_api.py" "$1" --root "$ROOT" --bind "$BIND" --port "$API_PORT" --propainter-root "$PROPAINTER_DIR" --gpu "$GPU" --wait "$WAIT_IDLE"
+    local extra=()
+    [[ -z "$API_GPU_PORTS" ]] || extra+=(--gpu-ports "$API_GPU_PORTS")
+    [[ -z "$API_CPU_CORES" ]] || extra+=(--cpu-cores "$API_CPU_CORES")
+    "$BOOT_PYTHON" "$ROOT/scripts/deploy_api.py" "$1" --root "$ROOT" --bind "$BIND" --port "$API_PORT" --propainter-root "$PROPAINTER_DIR" --gpu "$GPU" --wait "$WAIT_IDLE" ${extra[@]+"${extra[@]}"}
 }
 
 api_dependencies() {
@@ -534,13 +541,13 @@ step_api_start() {
 
 step_stop() {
     acquire_install_lock
-    if [[ $WITH_API == 1 || -f "$STATE/api/settings.json" ]]; then api_service stop; fi
+    if [[ $WITH_API == 1 || -f "$STATE/api/settings.json" || -f "$STATE/api/cluster.json" ]]; then api_service stop; fi
     helper stop
 }
 
 step_status() {
     helper status
-    if [[ $WITH_API == 1 || -f "$STATE/api/settings.json" ]]; then api_service status; fi
+    if [[ $WITH_API == 1 || -f "$STATE/api/settings.json" || -f "$STATE/api/cluster.json" ]]; then api_service status; fi
 }
 
 step_update() {
@@ -643,5 +650,5 @@ case "$COMMAND" in
     menu) menu ;; all) step_all ;; check) step_check ;; system) step_system ;;
     source) step_source ;; env) step_env ;; models) step_models ;; verify) step_verify ;; update) step_update ;;
     start) step_start ;; stop) step_stop ;; restart) step_stop; step_start ;; status) step_status ;;
-    api-start) step_api_start ;; api-stop) acquire_install_lock; api_service stop ;; api-status) api_service status ;;
+    api-start) step_api_start ;; api-stop) acquire_install_lock; api_service stop ;; api-restart) acquire_install_lock; api_service stop; step_api_start ;; api-status) api_service status ;;
 esac

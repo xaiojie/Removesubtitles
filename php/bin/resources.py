@@ -44,6 +44,15 @@ class Settings:
             return {key: numeric(updates.get(key, default), key) for key, default in base.items()}
 
         self.profiles = {key: amounts(base, profiles.get(key, {})) for key, base in DEFAULTS.items()}
+        cpu_env = os.environ.get('SUBTITLE_CPU_CORES')
+        if cpu_env is not None and cpu_env.strip() != '':
+            try:
+                cpu_val = numeric(float(cpu_env), 'SUBTITLE_CPU_CORES', 0.1)
+            except ValueError as exc:
+                raise ValueError(f'Invalid SUBTITLE_CPU_CORES={cpu_env!r}') from exc
+            for key in self.profiles:
+                if 'cpu_cores' not in profiles.get(key, {}):
+                    self.profiles[key]['cpu_cores'] = cpu_val
         self.lite_overrides = profiles.get('lite', {})
         self.margin = amounts(HEADROOM, data.get('headroom', {}))
         self.poll = numeric(data.get('poll_seconds', 1), 'poll_seconds', .05)
