@@ -84,8 +84,9 @@ def execute(directory, run_id, lease):
     env.update(SUBTITLE_RUN_ID=run_id, SUBTITLE_TRACE_FILE=str(run / 'stages.jsonl'), TMPDIR=str(run / 'tmp'))
     if reserve.get('gpu_uuid') and reserve['gpu_mib']:
         env['CUDA_VISIBLE_DEVICES'] = reserve['gpu_uuid']
-    for name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
-        env.setdefault(name, str(max(1, math.ceil(reserve['cpu_cores']))))
+    if reserve.get('cpu_cores', 0) > 0:
+        for name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+            env.setdefault(name, str(max(1, math.ceil(reserve['cpu_cores']))))
     python = (os.getenv('VSR_PYTHON') or ROOT / 'video-subtitle-remover/.venv/bin/python') if mode == 'lite' else (
         os.getenv('CLEAR_PYTHON') or ROOT / '.venv/bin/python')
     outcome = 'failed'
@@ -239,10 +240,13 @@ class Scheduler:
                 self.db.execute("UPDATE jobs SET state='failed',stage='处理失败',error='找不到任务目录' WHERE id=?", (job_id,))
             return None
         run.mkdir(parents=True)
-        claimed = {cpu for _, r, _ in active for cpu in r.get('cpu_ids', [])}
-        available = [cpu for cpu in self.probe.allowed if cpu not in claimed]
+        cpu_ids = []
+        if reserve.get('cpu_cores', 0) > 0:
+            claimed = {cpu for _, r, _ in active for cpu in r.get('cpu_ids', [])}
+            available = [cpu for cpu in self.probe.allowed if cpu not in claimed]
+            cpu_ids = (available or self.probe.allowed[:1])[:max(1, math.ceil(reserve['cpu_cores']))]
         reserve = dict(reserve, gpu_uuid=snapshot['gpu']['uuid'], start_work_mib=working_mib(folder),
-                       cpu_ids=(available or self.probe.allowed[:1])[:max(1, math.ceil(reserve['cpu_cores']))])
+                       cpu_ids=cpu_ids)
         stamp = time.time()
         queued_at = job['queued_at'] if 'queued_at' in job.keys() and job['queued_at'] else job['created']
         with (run / 'lease.lock').open('a') as lease:

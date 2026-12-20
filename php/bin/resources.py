@@ -17,11 +17,11 @@ KEYS = ('gpu_mib', 'ram_mib', 'cpu_cores', 'disk_mib')
 LABELS = dict(zip(KEYS, ('显存', '主机内存', 'CPU 核心', '临时磁盘')))
 # Admission estimates, not measured peaks. Tune per host after recording representative clips.
 DEFAULTS = {
-    'lite': dict(zip(KEYS, (4096, 3072, 4, 512))),
-    'clear': dict(zip(KEYS, (20480, 12288, 4, 1024))),
-    'propainter': dict(zip(KEYS, (22528, 8192, 4, 1536))),
+    'lite': dict(zip(KEYS, (4096, 3072, 0, 512))),
+    'clear': dict(zip(KEYS, (20480, 12288, 0, 1024))),
+    'propainter': dict(zip(KEYS, (22528, 8192, 0, 1536))),
 }
-HEADROOM = dict(zip(KEYS, (1536, 2048, 1, 2048)))
+HEADROOM = dict(zip(KEYS, (1536, 2048, 0, 2048)))
 
 
 def numeric(value, key, minimum=0):
