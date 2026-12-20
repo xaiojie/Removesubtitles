@@ -19,12 +19,13 @@ bash scripts/deploy.sh all --components both --with-api --network auto --yes
 bash scripts/deploy.sh api-status
 ```
 
-默认启动统一免鉴权内部接口：**`8810`**，单队列自动探测并负载均衡至本机全部可用 NVIDIA GPU（也可用 `--gpu 0,1` 指定子集）。单条命令即可启停：
+默认启动共享队列双 HTTP 端口（**`8811`** 与 **`8812`**，直接配合前端 Nginx `8810` 负载均衡，零 404），后端由单个多卡调度进程自动将任务负载均衡至本机全部可用 NVIDIA GPU。单条命令即可启停：
 
 ```bash
-bash scripts/deploy.sh api-start    # 启动 8810 统一入口 + 自动多卡调度队列
+bash scripts/deploy.sh api-start    # 启动 8811 + 8812 共享队列 + 自动多卡调度
 bash scripts/deploy.sh api-status
-curl -fsS http://127.0.0.1:8810/api/modes
+curl -fsS http://127.0.0.1:8811/api/modes
+curl -fsS http://127.0.0.1:8812/api/modes
 ```
 
 只管理 PHP 服务可使用 `api-start`、`api-status`、`api-stop`。后台进程支持断开 SSH 后继续运行。机器重启后执行 `api-start`。接口和队列日志分别在 `.deploy/api/http/service.log`、`.deploy/api/worker/service.log`。网页提交的三档任务和直接提交的 API 任务都进入该队列，每个视频有独立任务 ID。LTX 测试、MuseTalk 和显式自定义模型调用沿用网页服务的处理路径。[调度配置与资源记录](../docs/queue-scheduling.md)

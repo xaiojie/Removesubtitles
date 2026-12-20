@@ -80,8 +80,45 @@ def token_for(state):
     return token
 
 
+def parse_ports(spec):
+    ports = []
+    seen = set()
+    for raw in str(spec).split(','):
+        item = raw.strip()
+        if not item:
+            continue
+        if not item.isdigit():
+            raise ValueError(f'无效的端口配置：{item!r}')
+        port = int(item)
+        if not 1 <= port <= 65535:
+            raise ValueError(f'端口超出范围 1～65535：{port}')
+        if port in seen:
+            raise ValueError(f'重复的端口配置：{port}')
+        seen.add(port)
+        ports.append(port)
+    if not ports:
+        raise ValueError('--ports 至少需要一个端口')
+    return ports
+
+
+def http_service_names(ports):
+    return ['http'] if len(ports) == 1 else [f'http-{p}' for p in ports]
+
+
+def service_names_for(state, ports=None):
+    names = ['worker']
+    if ports is not None:
+        return tuple(names + http_service_names(ports))
+    found = []
+    if state.is_dir():
+        for entry in sorted(state.iterdir()):
+            if entry.is_dir() and (entry.name == 'http' or entry.name.startswith('http-')):
+                found.append(entry.name)
+    return tuple(names + (found or ['http']))
+
+
 def active(state):
-    return [name for name in SERVICES if service_record(state / name)]
+    return [name for name in service_names_for(state) if service_record(state / name)]
 
 
 def worker_busy(data):
@@ -120,9 +157,10 @@ def launch(directory, command, env, cwd):
         raise
 
 
-def catalog(settings, _token=None):
+def catalog(settings, port=None):
     host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(settings['bind'], settings['bind'])
-    url = 'http://' + address(host, settings['port']) + '/api/modes'
+    target_port = settings['port'] if port is None else port
+    url = 'http://' + address(host, target_port) + '/api/modes'
     request = urllib.request.Request(url)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(request, timeout=1) as response:
@@ -130,8 +168,11 @@ def catalog(settings, _token=None):
     return modes.get('default') == 'pro' and set(modes.get('modes', {})) == {'lite', 'pro', 'max'}
 
 
-def start(root, state, settings, services=SERVICES):
+def start(root, state, settings, services=None):
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ports = list(settings.get('ports') or [settings['port']])
+    if services is None:
+        services = service_names_for(state, ports)
     existing = active(state)
     saved = state / 'settings.json'
     if existing and (not saved.is_file() or json.loads(saved.read_text()) != settings):
@@ -158,29 +199,29 @@ def start(root, state, settings, services=SERVICES):
         env['CUDA_VISIBLE_DEVICES'] = settings['gpu']
     if settings.get('cpu_cores') is not None:
         env['SUBTITLE_CPU_CORES'] = str(settings['cpu_cores'])
-    bind = address(settings['bind'], settings['port'])
-    if 'http' in services and 'http' not in existing:
-        family = socket.AF_INET6 if ':' in settings['bind'] else socket.AF_INET
-        with socket.socket(family) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            probe.bind((settings['bind'], settings['port']))
+    http_map = dict(zip(http_service_names(ports), ports))
+    for name, port in http_map.items():
+        if name in services and name not in existing:
+            family = socket.AF_INET6 if ':' in settings['bind'] else socket.AF_INET
+            with socket.socket(family) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind((settings['bind'], port))
     if 'worker' in services and 'worker' not in existing and worker_busy(data):
         raise RuntimeError('已有独立 PHP worker 使用相同任务目录，请通过原方式管理该进程。')
-    commands = {
-        'worker': [php, str(root / 'php/bin/worker.php')],
-        'http': [
+    commands = {'worker': [php, str(root / 'php/bin/worker.php')]}
+    for name, port in http_map.items():
+        commands[name] = [
             php,
             '-d',
             'upload_max_filesize=2G',
             '-d',
             'post_max_size=2100M',
             '-S',
-            bind,
+            address(settings['bind'], port),
             '-t',
             str(webroot),
             str(webroot / 'index.php'),
-        ],
-    }
+        ]
     processes = {}
     tmp = saved.with_suffix('.tmp')
     tmp.write_text(json.dumps(settings))
@@ -188,22 +229,24 @@ def start(root, state, settings, services=SERVICES):
     try:
         for name in services:
             if name not in existing:
-                environment = dict(env, PHP_CLI_SERVER_WORKERS='4') if name == 'http' else env
+                environment = dict(env, PHP_CLI_SERVER_WORKERS='4') if name in http_map else env
                 processes[name] = launch(state / name, commands[name], environment, root)
+        checked_ports = [port for name, port in http_map.items() if name in services]
         for _ in range(60):
             if any(p.poll() is not None for p in processes.values()):
                 break
             ready = 'worker' not in services or ((data / 'queue.sqlite').is_file() and worker_busy(data))
             try:
-                if ready and ('http' not in services or catalog(settings)):
+                if ready and all(catalog(settings, port) for port in checked_ports):
                     gpu_label = f'GPU {settings["gpu"]} ' if settings.get('gpu') else '自动多卡调度 '
                     cpu_label = f'，CPU 核数 {settings["cpu_cores"]}' if settings.get('cpu_cores') is not None else ''
-                    print(f'PHP 服务已就绪 {gpu_label}{bind}，接口 /api/modes（内部免鉴权{cpu_label}）')
+                    binds = ', '.join(address(settings['bind'], port) for port in checked_ports) or address(settings['bind'], settings['port'])
+                    print(f'PHP 服务已就绪 {gpu_label}{binds}，接口 /api/modes（内部免鉴权{cpu_label}）')
                     return
             except (OSError, ValueError):
                 pass
             time.sleep(0.1)
-        raise RuntimeError(f'PHP 服务启动检查失败，请查看 {state}/{{http,worker}}/service.log')
+        raise RuntimeError(f'PHP 服务启动检查失败，请查看 {state}/*/service.log')
     except BaseException:
         for name in reversed(processes):
             stop_service(state / name)
@@ -256,12 +299,17 @@ def stop_instance(state, wait):
 def print_instance_status(state, label=''):
     services = active(state)
     prefix = f'[{label}] ' if label else ''
-    for name in SERVICES:
+    saved = state / 'settings.json'
+    settings = json.loads(saved.read_text()) if saved.is_file() else {}
+    ports = list(settings.get('ports') or ([settings['port']] if 'port' in settings else []))
+    expected = service_names_for(state, ports if ports else None)
+    for name in expected:
         print(f'{prefix}PHP', name, '运行中' if name in services else '已停止')
-    if 'http' in services and (state / 'settings.json').is_file():
-        settings = json.loads((state / 'settings.json').read_text())
+    running_http = [n for n in services if n == 'http' or n.startswith('http-')]
+    if running_http and settings:
         cpu_note = f'，CPU 核数 {settings["cpu_cores"]}' if settings.get('cpu_cores') is not None else ''
-        print(f'{prefix}监听', address(settings['bind'], settings['port']), f'接口 /api/modes{cpu_note}')
+        binds = ', '.join(address(settings['bind'], p) for p in (ports or [settings['port']]))
+        print(f'{prefix}监听', binds, f'接口 /api/modes{cpu_note}')
 
 
 def manage(options):
@@ -342,18 +390,23 @@ def manage(options):
         for item in saved_cluster:
             stop_instance(Path(item['state']), options.wait)
         (state / 'cluster.json').unlink(missing_ok=True)
+        ports = parse_ports(options.ports) if options.ports else [options.port]
         data = Path(os.getenv('SUBTITLE_DATA_DIR') or root / 'php/var').resolve()
         settings = {
             'bind': options.bind,
-            'port': options.port,
+            'port': ports[0],
             'gpu': options.gpu,
             'data': str(data),
             'propainter': propainter,
         }
+        if len(ports) > 1:
+            settings['ports'] = ports
         if cpu_cores is not None:
             settings['cpu_cores'] = cpu_cores
         if (state / 'settings.json').exists() and not os.getenv('SUBTITLE_DATA_DIR'):
             settings['data'] = json.loads((state / 'settings.json').read_text())['data']
+        if active(state) and (state / 'settings.json').is_file() and json.loads((state / 'settings.json').read_text()) != settings:
+            stop_instance(state, options.wait)
         start(root, state, settings)
         return
     stop_instance(state, options.wait)
@@ -368,6 +421,7 @@ def main(argv):
     parser.add_argument('--wait', type=int, default=300)
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8810)
+    parser.add_argument('--ports', default='')
     parser.add_argument('--gpu', default='')
     parser.add_argument('--gpu-ports', default='')
     parser.add_argument('--cpu-cores', type=float, default=None)

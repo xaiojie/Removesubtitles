@@ -20,8 +20,9 @@ RemoveSubtitles Linux 服务器部署
   --with-ltx                 额外安装 LTX，使用独立虚拟环境
   --with-api                 部署网页与 API 共用的三档推理队列，完整安装默认启用
   --without-api              仅部署自定义模型和实验功能所用的网页服务
-  --api-port PORT            PHP 接口端口，默认 8810；监听地址沿用 --bind/--public-host
-  --gpu-ports SPEC           可选，多端口分卡模式（例如 0:8811,1:8812）；默认留空，由单端口 8810 自动多卡调度
+  --api-port PORT            单端口 PHP 接口（显式传入时切换为单端口模式）；监听地址沿用 --bind/--public-host
+  --api-ports PORTS          共享队列多 HTTP 端口，默认 8811,8812（配合 Nginx 8810 负载均衡，共享同一队列并自动多卡调度）
+  --gpu-ports SPEC           可选，独立队列分卡模式（例如 0:8811,1:8812）；默认留空
   --cpu-cores N              可选，覆盖单任务 CPU 核心数（默认不限制，由系统自动调度）
   --ltx-root PATH            LTX 源码、环境和模型目录
   --ltx-tasks subtitle|watermark|both
@@ -99,7 +100,7 @@ PIP_URL=${PIP_INDEX_URL:-} TORCH_URL= HF_ENDPOINT= GITHUB_PREFIX=
 PORT=8765 BIND=127.0.0.1 PUBLIC_HOST= GPU=${CUDA_VISIBLE_DEVICES:-}
 PROPAINTER_DIR= DOWNLOAD_WORKERS=2
 PRESET=balanced WITH_LTX=0 LTX_DIR= LTX_TASKS=subtitle
-WITH_API=auto API_PORT=8810 API_GPU_PORTS= API_CPU_CORES=
+WITH_API=auto API_PORT=8811 API_PORTS=8811,8812 API_GPU_PORTS= API_CPU_CORES=
 OFFLINE=0 WHEELHOUSE= SKIP_SYSTEM=0 YES=0 COMMAND=menu
 UPDATE_REF=main UPDATE_ARCHIVE= WAIT_IDLE=300
 BIND_SET=0 PUBLIC_SET=0 NETWORK_SET=0 PIP_SET=0 TORCH_SET=0 HF_SET=0 CUDA_SET=0
@@ -117,8 +118,9 @@ while [[ $# -gt 0 ]]; do
         --with-ltx) WITH_LTX=1; shift ;;
         --with-api) WITH_API=1; shift ;;
         --without-api) WITH_API=0; shift ;;
-        --api-port) need_value "$@"; API_PORT=$2; API_GPU_PORTS=; shift 2 ;;
-        --gpu-ports) need_value "$@"; API_GPU_PORTS=$2; shift 2 ;;
+        --api-port) need_value "$@"; API_PORT=$2; API_PORTS=; API_GPU_PORTS=; shift 2 ;;
+        --api-ports) need_value "$@"; API_PORTS=$2; API_GPU_PORTS=; shift 2 ;;
+        --gpu-ports) need_value "$@"; API_GPU_PORTS=$2; API_PORTS=; shift 2 ;;
         --cpu-cores) need_value "$@"; API_CPU_CORES=$2; shift 2 ;;
         --ltx-root) need_value "$@"; LTX_DIR=$2; shift 2 ;;
         --ltx-tasks) need_value "$@"; LTX_TASKS=$2; shift 2 ;;
@@ -207,7 +209,7 @@ save_config() {
     acquire_install_lock
     mkdir -p "$STATE"
     local setting line
-    local settings=(COMPONENTS NETWORK PYTHON_BIN CUDA_WHEEL PIP_URL TORCH_URL HF_ENDPOINT GITHUB_PREFIX PORT BIND PUBLIC_HOST GPU PROPAINTER_DIR DOWNLOAD_WORKERS PRESET WITH_LTX LTX_DIR LTX_TASKS WITH_API API_PORT API_GPU_PORTS API_CPU_CORES)
+    local settings=(COMPONENTS NETWORK PYTHON_BIN CUDA_WHEEL PIP_URL TORCH_URL HF_ENDPOINT GITHUB_PREFIX PORT BIND PUBLIC_HOST GPU PROPAINTER_DIR DOWNLOAD_WORKERS PRESET WITH_LTX LTX_DIR LTX_TASKS WITH_API API_PORT API_PORTS API_GPU_PORTS API_CPU_CORES)
     umask 077
     : > "$STATE/config.sh.tmp"
     if [[ -f "$STATE/config.sh" ]]; then
@@ -251,6 +253,7 @@ helper() {
 api_service() {
     boot_python
     local extra=()
+    [[ -z "$API_PORTS" ]] || extra+=(--ports "$API_PORTS")
     [[ -z "$API_GPU_PORTS" ]] || extra+=(--gpu-ports "$API_GPU_PORTS")
     [[ -z "$API_CPU_CORES" ]] || extra+=(--cpu-cores "$API_CPU_CORES")
     "$BOOT_PYTHON" "$ROOT/scripts/deploy_api.py" "$1" --root "$ROOT" --bind "$BIND" --port "$API_PORT" --propainter-root "$PROPAINTER_DIR" --gpu "$GPU" --wait "$WAIT_IDLE" ${extra[@]+"${extra[@]}"}

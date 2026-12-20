@@ -292,3 +292,53 @@ class ApiDeploymentTests(unittest.TestCase):
                     deploy_api.stop_instance(state, 0)
                     for gpu in ('0', '1'):
                         deploy_api.stop_instance(state / f'gpu-{gpu}', 0)
+
+    def test_shared_queue_multi_port_serves_same_jobs_without_404(self):
+        if not shutil.which('php'):
+            self.skipTest('PHP CLI is required')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shutil.copytree(ROOT / 'php', root / 'php')
+            state = root / '.deploy/api'
+            ports = []
+            for _ in range(2):
+                with socket.socket() as probe:
+                    probe.bind(('127.0.0.1', 0))
+                    ports.append(probe.getsockname()[1])
+            p1, p2 = ports
+            if not sys.platform.startswith('linux'):
+                for module in (deploy_api, deploy_helper):
+                    p = patch.object(module, 'process_ticks', process_identity)
+                    p.start()
+                    self.addCleanup(p.stop)
+            data = root / 'shared-data'
+            with patch.dict(os.environ, {'SUBTITLE_DATA_DIR': str(data)}):
+                try:
+                    deploy_api.main(['start', '--root', folder, '--ports', f'{p1},{p2}', '--wait', '0'])
+                    self.assertEqual(set(deploy_api.active(state)), {'worker', f'http-{p1}', f'http-{p2}'})
+                    # Seed a completed job in the shared DB and verify BOTH ports see and serve it
+                    job_id = 'a' * 32
+                    job_dir = data / job_id
+                    job_dir.mkdir(parents=True)
+                    (job_dir / 'source.video').write_bytes(b'src')
+                    (job_dir / 'result.mp4').write_bytes(b'mp4-data')
+                    with sqlite3.connect(data / 'queue.sqlite') as db:
+                        db.execute(
+                            "INSERT INTO jobs(id,name,mode,state,percent,stage,created,queued_at) "
+                            "VALUES(?, 'clip.mp4', 'lite', 'done', 100, '处理完成', 100, 100)",
+                            (job_id,),
+                        )
+                    for port in (p1, p2):
+                        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/jobs/{job_id}', timeout=3) as resp:
+                            self.assertEqual(json.load(resp)['state'], 'done')
+                        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/jobs/{job_id}/output', timeout=3) as resp:
+                            self.assertEqual(resp.read(), b'mp4-data')
+                    req = urllib.request.Request(f'http://127.0.0.1:{p2}/api/jobs/{job_id}', method='DELETE')
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        self.assertTrue(json.load(resp)['deleted'])
+                    with urllib.request.urlopen(f'http://127.0.0.1:{p1}/api/cache', timeout=3) as resp:
+                        self.assertEqual(json.load(resp)['counts']['done'], 0)
+                    deploy_api.main(['stop', '--root', folder, '--wait', '0'])
+                    self.assertEqual(deploy_api.active(state), [])
+                finally:
+                    deploy_api.stop_instance(state, 0)
