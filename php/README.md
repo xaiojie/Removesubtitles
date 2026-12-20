@@ -19,7 +19,7 @@ bash scripts/deploy.sh all --components both --with-api --network auto --yes
 bash scripts/deploy.sh api-status
 ```
 
-默认按双卡启动免鉴权内部接口：**`8811`（GPU 0）** 与 **`8812`（GPU 1）**，每任务默认分配 `1` 核 CPU（`--gpu-ports 0:8811,1:8812 --cpu-cores 1`）。单条命令即可启停两个端口：
+默认按双卡启动免鉴权内部接口：**`8811`（GPU 0）** 与 **`8812`（GPU 1）**（`--gpu-ports 0:8811,1:8812`）。单条命令即可启停两个端口：
 
 ```bash
 bash scripts/deploy.sh api-start    # 自动停止旧 8810，启动 8811(GPU 0) + 8812(GPU 1)
