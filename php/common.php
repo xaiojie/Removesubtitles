@@ -81,6 +81,52 @@ function validRegions(mixed $regions, array $size): array
     return $normalized;
 }
 
+function validAreas(mixed $areas, array $size): array
+{
+    if (!is_array($areas) || !array_is_list($areas) || !$areas) {
+        throw new InvalidArgumentException('areas 需要至少一个字幕或水印框');
+    }
+    [$width, $height] = $size;
+    $normalized = [];
+    foreach ($areas as $item) {
+        if (!is_object($item)) {
+            throw new InvalidArgumentException('areas 每项需要包含坐标和 erasureType 对象');
+        }
+        $type = $item->erasureType ?? ($item->type ?? null);
+        if (!in_array($type, ['subtitle', 'watermark'], true)) {
+            throw new InvalidArgumentException('erasureType 仅支持 subtitle 或 watermark');
+        }
+        if (isset($item->x1, $item->y1, $item->x2, $item->y2)
+            && is_numeric($item->x1) && is_numeric($item->y1)
+            && is_numeric($item->x2) && is_numeric($item->y2)) {
+            $coords = [(float)$item->x1, (float)$item->y1, (float)$item->x2, (float)$item->y2];
+        } elseif (isset($item->area) && is_string($item->area)) {
+            $parts = preg_split('/[\s,]+/', trim($item->area));
+            if (!$parts || count($parts) !== 4 || count(array_filter($parts, 'is_numeric')) !== 4) {
+                throw new InvalidArgumentException('area 需要 4 个 0 到 1 之间的坐标数值');
+            }
+            $coords = array_map('floatval', $parts);
+        } else {
+            throw new InvalidArgumentException('每个区域需要 x1/y1/x2/y2 或 area 坐标');
+        }
+        [$x1, $y1, $x2, $y2] = $coords;
+        foreach ($coords as $v) {
+            if (!is_finite($v) || $v < 0.0 || $v > 1.0) {
+                throw new InvalidArgumentException('areas 归一化坐标须在 0 到 1 之间');
+            }
+        }
+        if ($x2 <= $x1 || $y2 <= $y1) {
+            throw new InvalidArgumentException('areas 坐标须满足 x1 < x2 且 y1 < y2');
+        }
+        $px1 = max(0, min($width - 2, (int)round($x1 * $width)));
+        $py1 = max(0, min($height - 2, (int)round($y1 * $height)));
+        $px2 = max($px1 + 2, min($width, (int)round($x2 * $width)));
+        $py2 = max($py1 + 2, min($height, (int)round($y2 * $height)));
+        $normalized[] = ['type' => $type, 'roi' => [$px1, $py1, $px2, $py2]];
+    }
+    return $normalized;
+}
+
 function dimensions(string $file): array
 {
     $cmd = [getenv('FFPROBE') ?: 'ffprobe', '-v', 'error', '-protocol_whitelist', 'file,pipe',

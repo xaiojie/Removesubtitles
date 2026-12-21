@@ -54,15 +54,15 @@ curl -fsS http://127.0.0.1:8812/api/modes
 | `GET /api/cache` | 查询当前任务目录缓存占用和各状态任务数 | 200，含 `counts`、`total_mb`、`cleanable_mb`、`intermediates_mb`、`disk_free_mb` |
 | `POST /api/cache/cleanup` | 批量清理历史任务缓存（自动跳过排队中与运行中的任务） | 200，含 `deleted_jobs`、`cleaned_jobs`、`deleted_orphans`、`skipped_active`、`freed_mb` |
 
-提交使用 `multipart/form-data`。文件字段为 `video`，档位字段为 `mode`，可选 `lite`、`pro`、`max`，省略时使用 `pro`。`regions` 是一个 JSON 数组。每个元素的 `type` 取 `subtitle` 或 `watermark`，`roi` 为显示画面的原像素坐标 `[左, 上, 右, 下]`，左上角为原点，右、下边界不包含在框内。浏览器预览若缩放过，需要换算回视频显示尺寸。Lite 只接受字幕选区。以下例子使用一段 1280×720 视频。
+提交使用 `multipart/form-data`。文件字段为 `video`，档位字段为 `mode`，可选 `lite`、`pro`、`max`，省略时使用 `pro`。选区推荐使用 `areas` JSON 数组（归一化 `0~1` 坐标，格式 `[{"x1":0.1,"y1":0.59,"x2":0.9,"y2":0.79,"erasureType":"subtitle","area":"0.10 0.59 0.90 0.79"}]`，服务端自动按视频显示尺寸换算为像素），同时向后兼容像素坐标的 `regions` 数组（`[{"type":"subtitle","roi":[左,上,右,下]}]`）。Lite 只接受字幕选区。以下例子提交一段视频：
 
 ```bash
 BASE=http://127.0.0.1:8810
 curl -sS "$BASE/api/modes"
 
 curl -sS "$BASE/api/jobs" \
-  -F 'video=@./片段.mp4' -F 'mode=pro' \
-  -F 'regions=[{"type":"subtitle","roi":[261,622,970,718]},{"type":"watermark","roi":[1015,531,1275,720]}]'
+  -F 'video=@./片段.mp4' -F 'mode=lite' \
+  -F 'areas=[{"x1":0.1,"y1":0.59,"x2":0.9,"y2":0.79,"erasureType":"subtitle","area":"0.10 0.59 0.90 0.79"}]'
 
 # 把返回的 id 填入变量
 ID='替换为返回的任务ID'

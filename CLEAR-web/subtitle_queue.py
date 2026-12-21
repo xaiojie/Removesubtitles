@@ -76,7 +76,7 @@ class SubtitleQueue:
         # Flask has already parsed the upload; stream its spool, including large files, to PHP.
         boundary = uuid4().hex
         prefix = bytearray()
-        for key in ('mode', 'regions', 'dimensions', 'catalog_sha256', 'engine', 'inference'):
+        for key in ('mode', 'areas', 'regions', 'dimensions', 'catalog_sha256', 'engine', 'inference'):
             if key in form:
                 prefix.extend((f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'
                                f'{form[key]}\r\n').encode('utf-8'))

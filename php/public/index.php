@@ -39,16 +39,29 @@ function submit(): never
     if (isset($_POST['catalog_sha256']) && $_POST['catalog_sha256'] !== $catalog['catalog_sha256']) {
         respond(409, ['error' => '处理档位配置已更新，请刷新后重新提交']);
     }
-    $raw = $_POST['regions'] ?? '';
-    if (!is_string($raw)) {
-        respond(422, ['error' => 'regions 需要 JSON 数组']);
+    $hasAreas = array_key_exists('areas', $_POST) && $_POST['areas'] !== '';
+    $hasRegions = array_key_exists('regions', $_POST) && $_POST['regions'] !== '';
+    if (!$hasAreas && !$hasRegions) {
+        respond(422, ['error' => '需要提供 areas（或 regions）JSON 数组']);
     }
     $size = dimensions($tmp);
     if (isset($_POST['dimensions']) && (!is_string($_POST['dimensions'])
         || json_decode($_POST['dimensions'], true) !== $size)) {
         respond(422, ['error' => '选区使用的显示尺寸与视频不一致']);
     }
-    $regions = validRegions(json_decode($raw), $size);
+    $sourceAreas = null;
+    if ($hasAreas) {
+        $rawAreas = $_POST['areas'];
+        $decodedAreas = is_string($rawAreas) ? json_decode($rawAreas) : json_decode(json_encode($rawAreas));
+        $regions = validAreas($decodedAreas, $size);
+        $sourceAreas = is_string($rawAreas) ? json_decode($rawAreas, true) : $rawAreas;
+    } else {
+        $raw = $_POST['regions'];
+        if (!is_string($raw)) {
+            respond(422, ['error' => 'regions 需要 JSON 数组']);
+        }
+        $regions = validRegions(json_decode($raw), $size);
+    }
     $plan = resolveProductPlan($mode, array_column($regions, 'type'));
     $source = ($_SERVER['HTTP_X_SUBTITLE_CLIENT'] ?? '') === 'web' ? 'web' : 'api';
     $name = basename(str_replace('\\', '/', (string)$file['name']));
@@ -64,6 +77,9 @@ function submit(): never
         }
         $config = ['mode' => $mode, 'dimensions' => $size, 'regions' => $regions, 'original_filename' => $name,
             'submitted_via' => $source, 'resolved_plan' => $plan];
+        if ($sourceAreas !== null) {
+            $config['areas'] = $sourceAreas;
+        }
         $json = json_encode($config, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_UNICODE);
         if (file_put_contents("$dir/request.json", $json) === false) {
             throw new RuntimeException('保存任务信息失败');
@@ -82,8 +98,8 @@ function submit(): never
     }
     header("Location: /api/jobs/$id");
     respond(202, [
-        'id' => $id, 'mode' => $mode, 'state' => 'queued', 'dimensions' => $size, 'status_url' => "/api/jobs/$id",
-        'submitted_via' => $source, 'resolved_plan' => $plan,
+        'id' => $id, 'mode' => $mode, 'state' => 'queued', 'dimensions' => $size, 'regions' => $regions,
+        'status_url' => "/api/jobs/$id", 'submitted_via' => $source, 'resolved_plan' => $plan,
     ]);
 }
 
