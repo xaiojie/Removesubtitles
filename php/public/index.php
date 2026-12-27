@@ -10,6 +10,163 @@ function respond(int $code, array $value): never
     exit;
 }
 
+function parseSizeBytes(string $raw, int $default): int
+{
+    $raw = trim($raw);
+    if ($raw === '') {
+        return $default;
+    }
+    if (preg_match('/^(\d+)\s*([kmg])?b?$/i', $raw, $m)) {
+        $scale = ['g' => 1024 ** 3, 'm' => 1024 ** 2, 'k' => 1024];
+        $unit = strtolower($m[2] ?? '');
+        $value = (int)$m[1] * ($scale[$unit] ?? 1);
+        return $value > 0 ? $value : $default;
+    }
+    return $default;
+}
+
+function isAllowedUrlHost(string $host): bool
+{
+    $hostsEnv = getenv('SUBTITLE_URL_ALLOWED_HOSTS');
+    if ($hostsEnv === false || trim($hostsEnv) === '') {
+        return true;
+    }
+    $host = strtolower(trim($host, "[] ."));
+    foreach (preg_split('/[\s,]+/', $hostsEnv) ?: [] as $rule) {
+        $rule = strtolower(trim($rule));
+        if ($rule === '') {
+            continue;
+        }
+        if (str_starts_with($rule, '*.')) {
+            $suffix = substr($rule, 1);
+            if (str_ends_with($host, $suffix) && strlen($host) > strlen($suffix)) {
+                return true;
+            }
+        } elseif (str_starts_with($rule, '.')) {
+            if (str_ends_with($host, $rule) && strlen($host) > strlen($rule)) {
+                return true;
+            }
+        } elseif ($host === trim($rule, '[]')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function validateVideoUrl(string $url, string $field = 'video_url'): string
+{
+    if ($url === '' || preg_match('/[\x00-\x1f\x7f\s]/', $url)) {
+        throw new InvalidArgumentException("$field 地址格式无效");
+    }
+    $parts = parse_url($url);
+    $scheme = is_array($parts) ? strtolower((string)($parts['scheme'] ?? '')) : '';
+    $host = is_array($parts) ? (string)($parts['host'] ?? '') : '';
+    if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
+        throw new InvalidArgumentException("$field 仅支持有效的 http/https 地址");
+    }
+    if (isset($parts['port']) && ((int)$parts['port'] < 1 || (int)$parts['port'] > 65535)) {
+        throw new InvalidArgumentException("$field 端口无效");
+    }
+    if (!isAllowedUrlHost($host)) {
+        throw new InvalidArgumentException("$field 主机不在允许的白名单内");
+    }
+    return $url;
+}
+
+function filenameFromUrl(string $url): string
+{
+    $urlPath = (string)(parse_url($url, PHP_URL_PATH) ?? '');
+    $decoded = rawurldecode($urlPath);
+    $name = basename(str_replace('\\', '/', $decoded));
+    $name = preg_replace('/[[:cntrl:]]/u', '', $name) ?? '';
+    return ($name !== '' && $name !== '.' && $name !== '..') ? $name : 'video';
+}
+
+function downloadRemoteVideo(string $url): string
+{
+    $maxBytes = parseSizeBytes((string)(getenv('SUBTITLE_URL_MAX_BYTES') ?: ''), 2 * 1024 ** 3);
+    $timeoutEnv = getenv('SUBTITLE_URL_TIMEOUT');
+    $timeout = ($timeoutEnv !== false && is_numeric(trim($timeoutEnv)) && (int)$timeoutEnv > 0)
+        ? (int)$timeoutEnv
+        : 300;
+    $connectTimeout = min(15, $timeout);
+
+    $tmp = tempnam(dataDir(), 'dl_');
+    if ($tmp === false) {
+        throw new RuntimeException('无法创建远程下载临时文件');
+    }
+
+    $host = strtolower(trim((string)(parse_url($url, PHP_URL_HOST) ?? ''), '[]'));
+    $cmd = [
+        getenv('CURL') ?: 'curl',
+        '-sS',
+        '-L',
+        '--fail',
+        '--proto', '=http,https',
+        '--proto-redir', '=http,https',
+        '--max-redirs', '5',
+        '--connect-timeout', (string)$connectTimeout,
+        '--max-time', (string)$timeout,
+        '--max-filesize', (string)$maxBytes,
+        '-o', $tmp,
+        '-w', "%{http_code}\t%{url_effective}",
+    ];
+    if (in_array($host, ['127.0.0.1', 'localhost', '::1'], true)) {
+        $cmd[] = '--noproxy';
+        $cmd[] = '*';
+    }
+    $cmd[] = '--';
+    $cmd[] = $url;
+
+    $descriptors = [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+    $proc = proc_open($cmd, $descriptors, $pipes);
+    if (!is_resource($proc)) {
+        @unlink($tmp);
+        throw new RuntimeException('无法启动 curl 下载远程视频');
+    }
+    $stdout = stream_get_contents($pipes[1]);
+    $stderr = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $rc = proc_close($proc);
+
+    if ($rc === 127) {
+        @unlink($tmp);
+        throw new RuntimeException('未安装 curl');
+    }
+    [$httpCodeRaw, $effectiveUrl] = array_pad(explode("\t", trim((string)$stdout), 2), 2, '');
+    $httpCode = (int)$httpCodeRaw;
+
+    if ($rc === 63) {
+        @unlink($tmp);
+        throw new RuntimeException('URL_TOO_LARGE', 413);
+    }
+    if ($rc !== 0) {
+        @unlink($tmp);
+        $detail = $httpCode >= 400 ? "HTTP $httpCode" : strtok(trim((string)$stderr), "\r\n");
+        throw new InvalidArgumentException('无法下载远程视频' . ($detail ? "：$detail" : ''));
+    }
+    if ($effectiveUrl !== '') {
+        $effectiveScheme = strtolower((string)(parse_url($effectiveUrl, PHP_URL_SCHEME) ?? ''));
+        $effectiveHost = (string)(parse_url($effectiveUrl, PHP_URL_HOST) ?? '');
+        if (!in_array($effectiveScheme, ['http', 'https'], true) || $effectiveHost === '' || !isAllowedUrlHost($effectiveHost)) {
+            @unlink($tmp);
+            throw new InvalidArgumentException('远程视频重定向地址不在允许范围内');
+        }
+    }
+    clearstatcache(true, $tmp);
+    $size = @filesize($tmp);
+    if ($size === false || $size <= 0) {
+        @unlink($tmp);
+        throw new InvalidArgumentException('远程视频内容为空');
+    }
+    if ($size > $maxBytes) {
+        @unlink($tmp);
+        throw new RuntimeException('URL_TOO_LARGE', 413);
+    }
+    return $tmp;
+}
+
 function resolveLocalVideoPath(string $videoPath): string
 {
     if ($videoPath === '' || str_contains($videoPath, "\0")) {
@@ -45,15 +202,47 @@ function resolveLocalVideoPath(string $videoPath): string
 
 function submit(): never
 {
-    $videoPathRaw = $_POST['video_path'] ?? null;
-    $localSource = null;
-    $file = null;
-    if ($videoPathRaw !== null && (!is_string($videoPathRaw) || trim($videoPathRaw) !== '')) {
-        if (!is_string($videoPathRaw)) {
-            respond(422, ['error' => 'video_path 须为本地文件路径']);
+    $params = $_POST;
+    if (stripos($_SERVER['CONTENT_TYPE'] ?? '', 'application/json') !== false) {
+        $rawBody = file_get_contents('php://input');
+        if (is_string($rawBody) && trim($rawBody) !== '') {
+            $decoded = json_decode($rawBody, true);
+            if (!is_array($decoded)) {
+                respond(400, ['error' => '请求体不是有效的 JSON 对象']);
+            }
+            $params = array_merge($params, $decoded);
         }
-        $localSource = resolveLocalVideoPath(trim($videoPathRaw));
-        $sourceFile = $localSource;
+    }
+
+    $videoPathRaw = $params['video_path'] ?? null;
+    if ($videoPathRaw !== null && !is_string($videoPathRaw)) {
+        respond(422, ['error' => 'video_path 须为本地路径或 URL 字符串']);
+    }
+    $videoUrlRaw = $params['video_url'] ?? null;
+    if ($videoUrlRaw !== null && !is_string($videoUrlRaw)) {
+        respond(422, ['error' => 'video_url 须为 URL 字符串']);
+    }
+    $videoPath = is_string($videoPathRaw) ? trim($videoPathRaw) : '';
+    $videoUrl = is_string($videoUrlRaw) ? trim($videoUrlRaw) : '';
+    if ($videoPath !== '' && $videoUrl !== '' && $videoPath !== $videoUrl) {
+        respond(422, ['error' => 'video_path 与 video_url 不能同时传入不同地址']);
+    }
+
+    $localSource = null;
+    $remoteUrl = null;
+    $file = null;
+    $tmp = null;
+    if ($videoUrl !== '') {
+        $remoteUrl = validateVideoUrl($videoUrl, 'video_url');
+    } elseif ($videoPath !== '') {
+        if (preg_match('/^[a-z][a-z0-9+.-]*:\/\//i', $videoPath)) {
+            if (!preg_match('/^https?:\/\//i', $videoPath)) {
+                respond(422, ['error' => 'video_path 仅支持 http/https 地址或本地文件路径']);
+            }
+            $remoteUrl = validateVideoUrl($videoPath, 'video_path');
+        } else {
+            $localSource = resolveLocalVideoPath($videoPath);
+        }
     } else {
         $file = $_FILES['video'] ?? null;
         if (($file['error'] ?? null) !== UPLOAD_ERR_OK) {
@@ -71,83 +260,123 @@ function submit(): never
         if (!is_string($tmp) || !is_uploaded_file($tmp)) {
             respond(400, ['error' => '无效上传']);
         }
-        $sourceFile = $tmp;
     }
+
     $catalog = productCatalog();
-    $mode = $_POST['mode'] ?? $catalog['default'];
+    $mode = $params['mode'] ?? $catalog['default'];
     if (!is_string($mode) || !isset($catalog['modes'][$mode])) {
         respond(422, ['error' => 'mode 可选 ' . implode('、', array_keys($catalog['modes']))]);
     }
-    if (array_key_exists('engine', $_POST) || array_key_exists('inference', $_POST)) {
+    if (array_key_exists('engine', $params) || array_key_exists('inference', $params)) {
         respond(422, ['error' => '三档处理使用所选档位的固定参数']);
     }
-    if (isset($_POST['catalog_sha256']) && $_POST['catalog_sha256'] !== $catalog['catalog_sha256']) {
+    if (isset($params['catalog_sha256']) && $params['catalog_sha256'] !== $catalog['catalog_sha256']) {
         respond(409, ['error' => '处理档位配置已更新，请刷新后重新提交']);
     }
-    $hasAreas = array_key_exists('areas', $_POST) && $_POST['areas'] !== '';
-    $hasRegions = array_key_exists('regions', $_POST) && $_POST['regions'] !== '';
+    $hasAreas = array_key_exists('areas', $params) && $params['areas'] !== '' && $params['areas'] !== null;
+    $hasRegions = array_key_exists('regions', $params) && $params['regions'] !== '' && $params['regions'] !== null;
     if (!$hasAreas && !$hasRegions) {
         respond(422, ['error' => '需要提供 areas（或 regions）JSON 数组']);
     }
-    $size = dimensions($sourceFile);
-    if (isset($_POST['dimensions']) && (!is_string($_POST['dimensions'])
-        || json_decode($_POST['dimensions'], true) !== $size)) {
-        respond(422, ['error' => '选区使用的显示尺寸与视频不一致']);
+    if (!$hasAreas && !is_string($params['regions']) && !is_array($params['regions'])) {
+        respond(422, ['error' => 'regions 需要 JSON 数组']);
     }
-    $sourceAreas = null;
-    if ($hasAreas) {
-        $rawAreas = $_POST['areas'];
-        $decodedAreas = is_string($rawAreas) ? json_decode($rawAreas) : json_decode(json_encode($rawAreas));
-        $regions = validAreas($decodedAreas, $size);
-        $sourceAreas = is_string($rawAreas) ? json_decode($rawAreas, true) : $rawAreas;
+
+    $downloadedTmp = null;
+    if ($remoteUrl !== null) {
+        try {
+            $downloadedTmp = downloadRemoteVideo($remoteUrl);
+        } catch (RuntimeException $e) {
+            if ($e->getCode() === 413) {
+                respond(413, ['error' => '远程视频超出大小限制']);
+            }
+            throw $e;
+        }
+        $sourceFile = $downloadedTmp;
+    } elseif ($localSource !== null) {
+        $sourceFile = $localSource;
     } else {
-        $raw = $_POST['regions'];
-        if (!is_string($raw)) {
-            respond(422, ['error' => 'regions 需要 JSON 数组']);
-        }
-        $regions = validRegions(json_decode($raw), $size);
+        $sourceFile = $tmp;
     }
-    $plan = resolveProductPlan($mode, array_column($regions, 'type'));
-    $source = ($_SERVER['HTTP_X_SUBTITLE_CLIENT'] ?? '') === 'web' ? 'web' : 'api';
-    $rawName = $localSource !== null ? basename($localSource) : (string)$file['name'];
-    $name = basename(str_replace('\\', '/', $rawName));
-    $name = preg_replace('/[[:cntrl:]]/u', '', $name) ?: 'video';
-    $id = bin2hex(random_bytes(16));
-    $dir = dataDir() . '/' . $id;
-    if (!mkdir($dir, 0770)) {
-        throw new RuntimeException('无法创建任务');
-    }
+
     try {
-        if ($localSource !== null) {
-            if (!@symlink($localSource, "$dir/source.video") && !copy($localSource, "$dir/source.video")) {
-                throw new RuntimeException('关联本地视频文件失败');
-            }
-        } elseif (!move_uploaded_file($tmp, "$dir/source.video")) {
-            throw new RuntimeException('保存上传文件失败');
-        }
-        $config = ['mode' => $mode, 'dimensions' => $size, 'regions' => $regions, 'original_filename' => $name,
-            'submitted_via' => $source, 'resolved_plan' => $plan];
-        if ($localSource !== null) {
-            $config['source_path'] = $localSource;
-        }
-        if ($sourceAreas !== null) {
-            $config['areas'] = $sourceAreas;
-        }
-        $json = json_encode($config, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_UNICODE);
-        if (file_put_contents("$dir/request.json", $json) === false) {
-            throw new RuntimeException('保存任务信息失败');
-        }
-        $now = microtime(true);
-        query("INSERT INTO jobs (id, name, mode, state, stage, created, queued_at) VALUES (?, ?, ?, 'queued', '排队中', ?, ?)",
-            [$id, $name, $mode, (int)$now, $now]);
-    } catch (Throwable $e) {
-        foreach (['source.video', 'request.json'] as $f) {
-            if (is_link("$dir/$f") || is_file("$dir/$f")) {
-                unlink("$dir/$f");
+        $size = dimensions($sourceFile);
+        if (isset($params['dimensions'])) {
+            $rawDimensions = $params['dimensions'];
+            $expectedSize = is_string($rawDimensions) ? json_decode($rawDimensions, true) : $rawDimensions;
+            if ($expectedSize !== $size) {
+                throw new InvalidArgumentException('选区使用的显示尺寸与视频不一致');
             }
         }
-        rmdir($dir);
-        throw $e;
+        $sourceAreas = null;
+        if ($hasAreas) {
+            $rawAreas = $params['areas'];
+            $decodedAreas = is_string($rawAreas) ? json_decode($rawAreas) : json_decode(json_encode($rawAreas));
+            $regions = validAreas($decodedAreas, $size);
+            $sourceAreas = is_string($rawAreas) ? json_decode($rawAreas, true) : $rawAreas;
+        } else {
+            $raw = $params['regions'];
+            $decodedRegions = is_string($raw) ? json_decode($raw) : json_decode(json_encode($raw));
+            $regions = validRegions($decodedRegions, $size);
+        }
+        $plan = resolveProductPlan($mode, array_column($regions, 'type'));
+        $source = ($_SERVER['HTTP_X_SUBTITLE_CLIENT'] ?? '') === 'web' ? 'web' : 'api';
+        if ($remoteUrl !== null) {
+            $name = filenameFromUrl($remoteUrl);
+        } else {
+            $rawName = $localSource !== null ? basename($localSource) : (string)$file['name'];
+            $name = basename(str_replace('\\', '/', $rawName));
+            $name = preg_replace('/[[:cntrl:]]/u', '', $name) ?: 'video';
+        }
+        $id = bin2hex(random_bytes(16));
+        $dir = dataDir() . '/' . $id;
+        if (!mkdir($dir, 0770)) {
+            throw new RuntimeException('无法创建任务');
+        }
+        try {
+            if ($downloadedTmp !== null) {
+                if (!rename($downloadedTmp, "$dir/source.video")) {
+                    throw new RuntimeException('保存远程视频文件失败');
+                }
+                $downloadedTmp = null;
+            } elseif ($localSource !== null) {
+                if (!@symlink($localSource, "$dir/source.video") && !copy($localSource, "$dir/source.video")) {
+                    throw new RuntimeException('关联本地视频文件失败');
+                }
+            } elseif (!move_uploaded_file($tmp, "$dir/source.video")) {
+                throw new RuntimeException('保存上传文件失败');
+            }
+            $config = ['mode' => $mode, 'dimensions' => $size, 'regions' => $regions, 'original_filename' => $name,
+                'submitted_via' => $source, 'resolved_plan' => $plan];
+            if ($localSource !== null) {
+                $config['source_path'] = $localSource;
+            }
+            if ($remoteUrl !== null) {
+                $config['source_url'] = $remoteUrl;
+            }
+            if ($sourceAreas !== null) {
+                $config['areas'] = $sourceAreas;
+            }
+            $json = json_encode($config, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_UNICODE);
+            if (file_put_contents("$dir/request.json", $json) === false) {
+                throw new RuntimeException('保存任务信息失败');
+            }
+            $now = microtime(true);
+            query("INSERT INTO jobs (id, name, mode, state, stage, created, queued_at) VALUES (?, ?, ?, 'queued', '排队中', ?, ?)",
+                [$id, $name, $mode, (int)$now, $now]);
+        } catch (Throwable $e) {
+            foreach (['source.video', 'request.json'] as $f) {
+                if (is_link("$dir/$f") || is_file("$dir/$f")) {
+                    unlink("$dir/$f");
+                }
+            }
+            rmdir($dir);
+            throw $e;
+        }
+    } finally {
+        if ($downloadedTmp !== null && is_file($downloadedTmp)) {
+            @unlink($downloadedTmp);
+        }
     }
     header("Location: /api/jobs/$id");
     respond(202, [
