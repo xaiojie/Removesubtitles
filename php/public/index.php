@@ -10,23 +10,68 @@ function respond(int $code, array $value): never
     exit;
 }
 
+function resolveLocalVideoPath(string $videoPath): string
+{
+    if ($videoPath === '' || str_contains($videoPath, "\0")) {
+        throw new InvalidArgumentException('video_path 无效');
+    }
+    $real = realpath($videoPath);
+    if ($real === false || !is_file($real) || !is_readable($real)) {
+        throw new InvalidArgumentException('video_path 指定的本地文件不存在或不可读');
+    }
+    $rootsEnv = getenv('SUBTITLE_LOCAL_ROOTS');
+    $rawRoots = ($rootsEnv !== false && trim($rootsEnv) !== '') ? $rootsEnv : '/var/www';
+    $allowed = false;
+    foreach (explode(':', $rawRoots) as $entry) {
+        $entry = trim($entry);
+        if ($entry === '') {
+            continue;
+        }
+        $rootReal = realpath($entry);
+        if ($rootReal === false || !is_dir($rootReal)) {
+            continue;
+        }
+        $prefix = rtrim($rootReal, '/') . '/';
+        if (str_starts_with($real, $prefix)) {
+            $allowed = true;
+            break;
+        }
+    }
+    if (!$allowed) {
+        throw new InvalidArgumentException('video_path 不在允许的本地目录白名单内');
+    }
+    return $real;
+}
+
 function submit(): never
 {
-    $file = $_FILES['video'] ?? null;
-    if (($file['error'] ?? null) !== UPLOAD_ERR_OK) {
-        // When the entire POST is too large, PHP discards both form fields and files.
-        $limit = trim(ini_get('post_max_size'));
-        $scale = ['g' => 1024 ** 3, 'm' => 1024 ** 2, 'k' => 1024];
-        $bytes = (int)$limit * ($scale[strtolower(substr($limit, -1))] ?? 1);
-        $tooLarge = ($bytes > 0 && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $bytes)
-            || in_array($file['error'] ?? null, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true);
-        respond($tooLarge ? 413 : 400, [
-            'error' => $tooLarge ? '上传超出大小限制' : '需要上传完整的 video 文件',
-        ]);
-    }
-    $tmp = $file['tmp_name'];
-    if (!is_string($tmp) || !is_uploaded_file($tmp)) {
-        respond(400, ['error' => '无效上传']);
+    $videoPathRaw = $_POST['video_path'] ?? null;
+    $localSource = null;
+    $file = null;
+    if ($videoPathRaw !== null && (!is_string($videoPathRaw) || trim($videoPathRaw) !== '')) {
+        if (!is_string($videoPathRaw)) {
+            respond(422, ['error' => 'video_path 须为本地文件路径']);
+        }
+        $localSource = resolveLocalVideoPath(trim($videoPathRaw));
+        $sourceFile = $localSource;
+    } else {
+        $file = $_FILES['video'] ?? null;
+        if (($file['error'] ?? null) !== UPLOAD_ERR_OK) {
+            // When the entire POST is too large, PHP discards both form fields and files.
+            $limit = trim(ini_get('post_max_size'));
+            $scale = ['g' => 1024 ** 3, 'm' => 1024 ** 2, 'k' => 1024];
+            $bytes = (int)$limit * ($scale[strtolower(substr($limit, -1))] ?? 1);
+            $tooLarge = ($bytes > 0 && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $bytes)
+                || in_array($file['error'] ?? null, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true);
+            respond($tooLarge ? 413 : 400, [
+                'error' => $tooLarge ? '上传超出大小限制' : '需要上传完整的 video 文件',
+            ]);
+        }
+        $tmp = $file['tmp_name'];
+        if (!is_string($tmp) || !is_uploaded_file($tmp)) {
+            respond(400, ['error' => '无效上传']);
+        }
+        $sourceFile = $tmp;
     }
     $catalog = productCatalog();
     $mode = $_POST['mode'] ?? $catalog['default'];
@@ -44,7 +89,7 @@ function submit(): never
     if (!$hasAreas && !$hasRegions) {
         respond(422, ['error' => '需要提供 areas（或 regions）JSON 数组']);
     }
-    $size = dimensions($tmp);
+    $size = dimensions($sourceFile);
     if (isset($_POST['dimensions']) && (!is_string($_POST['dimensions'])
         || json_decode($_POST['dimensions'], true) !== $size)) {
         respond(422, ['error' => '选区使用的显示尺寸与视频不一致']);
@@ -64,7 +109,8 @@ function submit(): never
     }
     $plan = resolveProductPlan($mode, array_column($regions, 'type'));
     $source = ($_SERVER['HTTP_X_SUBTITLE_CLIENT'] ?? '') === 'web' ? 'web' : 'api';
-    $name = basename(str_replace('\\', '/', (string)$file['name']));
+    $rawName = $localSource !== null ? basename($localSource) : (string)$file['name'];
+    $name = basename(str_replace('\\', '/', $rawName));
     $name = preg_replace('/[[:cntrl:]]/u', '', $name) ?: 'video';
     $id = bin2hex(random_bytes(16));
     $dir = dataDir() . '/' . $id;
@@ -72,11 +118,18 @@ function submit(): never
         throw new RuntimeException('无法创建任务');
     }
     try {
-        if (!move_uploaded_file($tmp, "$dir/source.video")) {
+        if ($localSource !== null) {
+            if (!@symlink($localSource, "$dir/source.video") && !copy($localSource, "$dir/source.video")) {
+                throw new RuntimeException('关联本地视频文件失败');
+            }
+        } elseif (!move_uploaded_file($tmp, "$dir/source.video")) {
             throw new RuntimeException('保存上传文件失败');
         }
         $config = ['mode' => $mode, 'dimensions' => $size, 'regions' => $regions, 'original_filename' => $name,
             'submitted_via' => $source, 'resolved_plan' => $plan];
+        if ($localSource !== null) {
+            $config['source_path'] = $localSource;
+        }
         if ($sourceAreas !== null) {
             $config['areas'] = $sourceAreas;
         }
@@ -89,7 +142,7 @@ function submit(): never
             [$id, $name, $mode, (int)$now, $now]);
     } catch (Throwable $e) {
         foreach (['source.video', 'request.json'] as $f) {
-            if (is_file("$dir/$f")) {
+            if (is_link("$dir/$f") || is_file("$dir/$f")) {
                 unlink("$dir/$f");
             }
         }
