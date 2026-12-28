@@ -200,7 +200,7 @@ function resolveLocalVideoPath(string $videoPath): string
     return $real;
 }
 
-function submit(): never
+function requestParams(): array
 {
     $params = $_POST;
     if (stripos($_SERVER['CONTENT_TYPE'] ?? '', 'application/json') !== false) {
@@ -213,7 +213,76 @@ function submit(): never
             $params = array_merge($params, $decoded);
         }
     }
+    return $params;
+}
 
+function parseOptionalBool(mixed $raw): ?bool
+{
+    if ($raw === null || $raw === '') {
+        return null;
+    }
+    if (is_bool($raw)) {
+        return $raw;
+    }
+    $val = strtolower(trim((string)$raw));
+    if (in_array($val, ['1', 'true', 'yes', 'on'], true)) {
+        return true;
+    }
+    if (in_array($val, ['0', 'false', 'no', 'off'], true)) {
+        return false;
+    }
+    throw new InvalidArgumentException('布尔参数值无效');
+}
+
+function parseDetectTypesParam(mixed $raw, string $default = 'all'): string
+{
+    if ($raw === null || $raw === '') {
+        return $default;
+    }
+    if (is_array($raw)) {
+        $parts = array_map(static fn($v) => strtolower(trim((string)$v)), $raw);
+    } elseif (is_string($raw)) {
+        $trimmed = trim($raw);
+        if (str_starts_with($trimmed, '[')) {
+            $decoded = json_decode($trimmed, true);
+            if (!is_array($decoded)) {
+                throw new InvalidArgumentException('types 格式无效，可选 all、subtitle、watermark');
+            }
+            $parts = array_map(static fn($v) => strtolower(trim((string)$v)), $decoded);
+        } else {
+            $lower = strtolower($trimmed);
+            if (in_array($lower, ['all', 'both'], true)) {
+                return 'all';
+            }
+            $parts = array_map('trim', explode(',', $lower));
+        }
+    } else {
+        throw new InvalidArgumentException('types 格式无效，可选 all、subtitle、watermark');
+    }
+    $parts = array_values(array_unique(array_filter($parts, static fn($v) => $v !== '')));
+    if (!$parts || array_diff($parts, ['subtitle', 'watermark'])) {
+        throw new InvalidArgumentException('types 仅支持 all、subtitle、watermark');
+    }
+    return count($parts) === 2 ? 'all' : $parts[0];
+}
+
+function parseMaxSamplesParam(mixed $raw, int $default = 24): int
+{
+    if ($raw === null || $raw === '') {
+        return $default;
+    }
+    if (!is_numeric($raw) || (int)$raw != (float)$raw) {
+        throw new InvalidArgumentException('max_samples 须为 2 到 60 之间的整数');
+    }
+    $value = (int)$raw;
+    if ($value < 2 || $value > 60) {
+        throw new InvalidArgumentException('max_samples 须为 2 到 60 之间的整数');
+    }
+    return $value;
+}
+
+function resolveRequestVideo(array $params): array
+{
     $videoPathRaw = $params['video_path'] ?? null;
     if ($videoPathRaw !== null && !is_string($videoPathRaw)) {
         respond(422, ['error' => 'video_path 须为本地路径或 URL 字符串']);
@@ -262,6 +331,125 @@ function submit(): never
         }
     }
 
+    return [
+        'local_source' => $localSource,
+        'remote_url' => $remoteUrl,
+        'file' => $file,
+        'tmp' => $tmp,
+    ];
+}
+
+function runAutoDetect(string $videoFile, string $types = 'all', int $maxSamples = 24): array
+{
+    $python = getenv('SUBTITLE_DETECT_PYTHON')
+        ?: (getenv('VSR_PYTHON') ?: ROOT . '/video-subtitle-remover/.venv/bin/python');
+    $script = getenv('SUBTITLE_DETECT_SCRIPT') ?: ROOT . '/php/inference/detect_regions.py';
+    if (!is_string($python) || !is_executable($python) || !is_file($script)) {
+        throw new RuntimeException('DETECT_UNAVAILABLE', 503);
+    }
+
+    $outTmp = tempnam(dataDir(), 'det_');
+    if ($outTmp === false) {
+        throw new RuntimeException('无法创建自动识别临时结果文件');
+    }
+
+    try {
+        $cmd = [$python, '-u', $script, $videoFile, '--types', $types, '--max-samples', (string)$maxSamples, '--output', $outTmp];
+        $descriptors = [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $proc = proc_open($cmd, $descriptors, $pipes);
+        if (!is_resource($proc)) {
+            throw new RuntimeException('无法启动自动识别进程');
+        }
+        stream_get_contents($pipes[1]);
+        $stderr = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $rc = proc_close($proc);
+
+        if ($rc !== 0) {
+            $errMsg = '自动识别失败';
+            foreach (array_reverse(preg_split('/\r?\n/', trim((string)$stderr)) ?: []) as $line) {
+                $decoded = json_decode($line, true);
+                if (is_array($decoded) && !empty($decoded['error'])) {
+                    $errMsg = (string)$decoded['error'];
+                    break;
+                }
+                if (trim($line) !== '') {
+                    $errMsg = trim($line);
+                    break;
+                }
+            }
+            throw new RuntimeException(mb_substr($errMsg, 0, 400));
+        }
+
+        $rawOut = @file_get_contents($outTmp);
+        $data = is_string($rawOut) ? json_decode($rawOut, true) : null;
+        if (!is_array($data) || !isset($data['areas'], $data['regions'], $data['dimensions'])) {
+            throw new RuntimeException('自动识别返回了无效结果');
+        }
+        return $data;
+    } finally {
+        @unlink($outTmp);
+    }
+}
+
+function detectEndpoint(): never
+{
+    $params = requestParams();
+    $types = parseDetectTypesParam($params['types'] ?? ($params['detect_types'] ?? null), 'all');
+    $maxSamples = parseMaxSamplesParam($params['max_samples'] ?? null, 24);
+    $video = resolveRequestVideo($params);
+
+    $downloadedTmp = null;
+    if ($video['remote_url'] !== null) {
+        try {
+            $downloadedTmp = downloadRemoteVideo($video['remote_url']);
+        } catch (RuntimeException $e) {
+            if ($e->getCode() === 413) {
+                respond(413, ['error' => '远程视频超出大小限制']);
+            }
+            throw $e;
+        }
+        $sourceFile = $downloadedTmp;
+    } elseif ($video['local_source'] !== null) {
+        $sourceFile = $video['local_source'];
+    } else {
+        $sourceFile = $video['tmp'];
+    }
+
+    $result = null;
+    $unavailable = false;
+    try {
+        dimensions($sourceFile);
+        try {
+            $result = runAutoDetect($sourceFile, $types, $maxSamples);
+        } catch (RuntimeException $e) {
+            if ($e->getCode() === 503 && $e->getMessage() === 'DETECT_UNAVAILABLE') {
+                $unavailable = true;
+            } else {
+                throw $e;
+            }
+        }
+    } finally {
+        if ($downloadedTmp !== null && is_file($downloadedTmp)) {
+            @unlink($downloadedTmp);
+        }
+    }
+    if ($unavailable) {
+        respond(503, ['error' => '自动识别环境不可用，请检查 Lite 推理环境与模型']);
+    }
+    respond(200, $result);
+}
+
+function submit(): never
+{
+    $params = requestParams();
+    $video = resolveRequestVideo($params);
+    $localSource = $video['local_source'];
+    $remoteUrl = $video['remote_url'];
+    $file = $video['file'];
+    $tmp = $video['tmp'];
+
     $catalog = productCatalog();
     $mode = $params['mode'] ?? $catalog['default'];
     if (!is_string($mode) || !isset($catalog['modes'][$mode])) {
@@ -275,12 +463,18 @@ function submit(): never
     }
     $hasAreas = array_key_exists('areas', $params) && $params['areas'] !== '' && $params['areas'] !== null;
     $hasRegions = array_key_exists('regions', $params) && $params['regions'] !== '' && $params['regions'] !== null;
-    if (!$hasAreas && !$hasRegions) {
+    $autoDetectFlag = parseOptionalBool($params['auto_detect'] ?? null);
+    $useAutoDetect = !$hasAreas && !$hasRegions && $autoDetectFlag !== false;
+    if (!$hasAreas && !$hasRegions && !$useAutoDetect) {
         respond(422, ['error' => '需要提供 areas（或 regions）JSON 数组']);
     }
-    if (!$hasAreas && !is_string($params['regions']) && !is_array($params['regions'])) {
+    if (!$hasAreas && $hasRegions && !is_string($params['regions']) && !is_array($params['regions'])) {
         respond(422, ['error' => 'regions 需要 JSON 数组']);
     }
+    $detectTypes = $useAutoDetect
+        ? parseDetectTypesParam($params['detect_types'] ?? ($params['types'] ?? null), $mode === 'lite' ? 'subtitle' : 'all')
+        : 'all';
+    $maxSamples = $useAutoDetect ? parseMaxSamplesParam($params['max_samples'] ?? null, 24) : 24;
 
     $downloadedTmp = null;
     if ($remoteUrl !== null) {
@@ -309,7 +503,32 @@ function submit(): never
             }
         }
         $sourceAreas = null;
-        if ($hasAreas) {
+        $autoDetected = false;
+        if ($useAutoDetect) {
+            try {
+                $detected = runAutoDetect($sourceFile, $detectTypes, $maxSamples);
+            } catch (RuntimeException $e) {
+                if ($e->getCode() === 503 && $e->getMessage() === 'DETECT_UNAVAILABLE') {
+                    if ($downloadedTmp !== null && is_file($downloadedTmp)) {
+                        @unlink($downloadedTmp);
+                    }
+                    if ($autoDetectFlag === true) {
+                        respond(503, ['error' => '自动识别环境不可用，请检查 Lite 推理环境与模型']);
+                    }
+                    respond(422, ['error' => '需要提供 areas（或 regions）JSON 数组']);
+                }
+                throw $e;
+            }
+            if (empty($detected['regions'])) {
+                if ($downloadedTmp !== null && is_file($downloadedTmp)) {
+                    @unlink($downloadedTmp);
+                }
+                respond(422, ['error' => '未自动检测到字幕或水印区域，请手动指定 areas 或 regions']);
+            }
+            $regions = validRegions(json_decode(json_encode($detected['regions'])), $size);
+            $sourceAreas = $detected['areas'];
+            $autoDetected = true;
+        } elseif ($hasAreas) {
             $rawAreas = $params['areas'];
             $decodedAreas = is_string($rawAreas) ? json_decode($rawAreas) : json_decode(json_encode($rawAreas));
             $regions = validAreas($decodedAreas, $size);
@@ -357,6 +576,9 @@ function submit(): never
             if ($sourceAreas !== null) {
                 $config['areas'] = $sourceAreas;
             }
+            if ($autoDetected) {
+                $config['auto_detected'] = true;
+            }
             $json = json_encode($config, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_UNICODE);
             if (file_put_contents("$dir/request.json", $json) === false) {
                 throw new RuntimeException('保存任务信息失败');
@@ -379,10 +601,15 @@ function submit(): never
         }
     }
     header("Location: /api/jobs/$id");
-    respond(202, [
+    $response = [
         'id' => $id, 'mode' => $mode, 'state' => 'queued', 'dimensions' => $size, 'regions' => $regions,
         'status_url' => "/api/jobs/$id", 'submitted_via' => $source, 'resolved_plan' => $plan,
-    ]);
+    ];
+    if ($autoDetected) {
+        $response['auto_detected'] = true;
+        $response['areas'] = $sourceAreas;
+    }
+    respond(202, $response);
 }
 
 try {
@@ -391,6 +618,9 @@ try {
     $method = $_SERVER['REQUEST_METHOD'];
     if ($path === '/api/modes' && $method === 'GET') {
         respond(200, productCatalog());
+    }
+    if ($path === '/api/detect' && $method === 'POST') {
+        detectEndpoint();
     }
     if ($path === '/api/cache' && $method === 'GET') {
         respond(200, cacheSummary());
@@ -439,6 +669,12 @@ try {
         $job['resolved_plan'] = $config['resolved_plan'] ?? null;
         $job['regions'] = $config['regions'] ?? null;
         $job['dimensions'] = $config['dimensions'] ?? null;
+        if (isset($config['areas'])) {
+            $job['areas'] = $config['areas'];
+        }
+        if (!empty($config['auto_detected'])) {
+            $job['auto_detected'] = true;
+        }
         $job['pipeline'] = $job['resolved_plan']['stages'] ?? null;
         if ($job['state'] === 'done' && is_file("$folder/standard/quality.json")) {
             $job['quality'] = json_decode(file_get_contents("$folder/standard/quality.json"), true);

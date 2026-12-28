@@ -301,6 +301,28 @@ def product_modes():
     return jsonify(catalog), status
 
 
+@app.post('/api/detect')
+def detect_regions_endpoint():
+    if request.headers.get('Origin', request.host_url.rstrip('/')) != request.host_url.rstrip('/'):
+        abort(403)
+    if request.mimetype == 'multipart/form-data' and request.content_length is not None:
+        result, code = SubtitleQueue(WORKSPACE).json_request('POST', '/api/detect', body=request.stream, headers={
+            'Content-Type': request.content_type, 'Content-Length': str(request.content_length),
+        })
+        return jsonify(result), code
+    payload = request.get_json(silent=True)
+    if payload is None:
+        payload = request.form.to_dict()
+    elif not isinstance(payload, dict):
+        return jsonify(error='请求体需要 JSON 对象。'), 400
+    encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    result, code = SubtitleQueue(WORKSPACE).json_request(
+        'POST', '/api/detect', body=encoded,
+        headers={'Content-Type': 'application/json', 'Content-Length': str(len(encoded))},
+    )
+    return jsonify(result), code
+
+
 @app.get('/api/cache')
 def cache_info():
     result, code = SubtitleQueue(WORKSPACE).json_request('GET', '/api/cache')
